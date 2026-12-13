@@ -14,10 +14,10 @@ It runs in the user's session, beside PipeWire, and does three things:
    ports anything but the sense, channel for channel (the voicing, or a
    second voicing such as a tuning A/B sink); into its sense ports
    only the sense, channel for channel; into the amps only the protect
-   stage's output, channel for channel; out of the sense nothing else. A
-   missing link is silence and is allowed; any other link is a fault. It
-   also checks the carrier: the protect stage's input and the sense at unity
-   volume, unmuted.
+   stage's output, channel for channel; out of the sense nothing else.
+   Missing program links are silence. A missing sense link while any amp
+   input is connected is a fault. Both protect streams, the sense and the
+   amps' sink must be at unity volume, unmuted.
 3. **Report.** On every link, carrier or playback change, and every 50 ms
    while active (and for QUIET_SETTLE_S after going quiet, so the supervisor
    enters idle with a fresh report), it writes
@@ -510,6 +510,9 @@ class Card:
         return got
 
     def granted(self):
+        # A hold or a failed read forbids linking but is not proof that a
+        # previous grant ended. Only a successful zero read proves release.
+        self.released = False
         if self.fd is None:
             return False
         buf = bytearray(_VAL_SIZE)
@@ -520,9 +523,11 @@ class Card:
             if e.errno in (errno.ENODEV, errno.EBADF, errno.ENXIO, errno.EIO):
                 self.lost(e)
             return False
+        value = struct.unpack_from("q", buf, 72)[0]
+        self.released = value == 0
         if os.path.exists(SELFCHECK_ACTIVE) or os.path.exists(SLEEP_HOLD):
             return False
-        return struct.unpack_from("q", buf, 72)[0] == 1
+        return value == 1
 
     def lost(self, why):
         """Closes a control that can no longer be read, logging it once.
@@ -700,7 +705,12 @@ class Graph:
             p = o["info"].get("props") or {}
             if p.get("node.id") != nid or p.get("port.direction") != direction or p.get("port.monitor"):
                 continue
-            out[p.get("audio.channel")] = o["id"]
+            channel = p.get("audio.channel")
+            if channel in out:
+                # Choosing one of two ports by enumeration order cannot
+                # establish the channel map.
+                return {}
+            out[channel] = o["id"]
         return out
 
     def links(self):
@@ -757,14 +767,19 @@ def props_arg(vols, mute):
     return "{ mute: %s, channelVolumes: [ %s ] }" % ("true" if mute else "false", ", ".join(repr(float(v)) for v in vols))
 
 
-def unity(props):
-    if not props:
+def unity(props, minimum=1):
+    def one(v):
+        return type(v) in (int, float) and 1.0 - 1e-6 <= v <= 1.0 + 1e-6
+
+    if not props or props.get("mute") is not False or props.get("softMute", False) is not False:
         return False
-    if props.get("mute", False):
+    if not one(props.get("volume")):
         return False
-    if abs(props.get("volume", 1.0) - 1.0) > 1e-6:
+    channels = props.get("channelVolumes")
+    if not isinstance(channels, list) or len(channels) < minimum or not all(map(one, channels)):
         return False
-    return all(abs(v - 1.0) <= 1e-6 for v in props.get("channelVolumes", [1.0]))
+    soft = props.get("softVolumes", channels)
+    return isinstance(soft, list) and len(soft) == len(channels) and all(map(one, soft))
 
 
 class Session:
@@ -794,9 +809,14 @@ class Session:
         self.vs_settled = False
         self.vs_saved = None
         self.last_try = -10.0
+        self.last_sense_try = -10.0
+        self.grant_fault = False
         self.last_suspend = -10.0
         self.last_unity = -10.0
         self.pending = {}
+        # A client can restart between requesting the sense unlinks and
+        # seeing them disappear. Never build an amp path on those links.
+        self.retiring_sense = set()
         # the persistent connection for unlinks, and when each link was
         # last asked to go through it
         self.cli = PwCli()
@@ -807,7 +827,18 @@ class Session:
         self.idle_since = None
 
     def wanted(self, g):
-        """The links the helper owns: (out port, in port) pairs, or None if a node is missing."""
+        """Amp pairs followed by sense pairs, or None for an incomplete graph."""
+        return g.memo("wanted", lambda: self._wanted(g))
+
+    def _wanted(self, g):
+        names = {PROTECT_INPUT, self.protect_out, self.speaker}
+        if self.sense:
+            names.add(self.sense_name)
+        # node_id alone picks the first node even when a second instance
+        # could have hardware links outside the set we are checking.
+        if sum((o["info"].get("props") or {}).get("node.name") in names
+               for o in g.of_type("Node")) != len(names):
+            return None
         protect = g.node_id(PROTECT_INPUT)
         pout = g.node_id(self.protect_out)
         spk = g.node_id(self.speaker)
@@ -820,7 +851,7 @@ class Session:
         want = []
         for i in range(self.amps):
             a = f"AUX{i}"
-            if a not in po or a not in si:
+            if a not in pin or a not in po or a not in si:
                 return None
             want.append((po[a], si[a]))
         if self.sense:
@@ -832,39 +863,64 @@ class Session:
                 want.append((so[a], pin[b]))
         return want
 
+    def sense_ready(self, g, want):
+        """The passive sense can be paused until the speaker driver starts.
+        Negotiation or pw-link exiting successfully is not a connected path.
+        This proves topology only, never the presence of physical samples."""
+        if not self.sense:
+            return True
+        states = {(o, i): g.objs[lid]["info"].get("state") for lid, o, i in g.links()}
+        playing = any(states.get(pair) == "active" for pair in want[:self.amps])
+        acceptable = ("active",) if playing else ("paused", "active")
+        return all(states.get(pair) in acceptable for pair in want[self.amps:])
+
     def check(self, g):
         """(links_ok, carrier_ok) for the current graph."""
         return g.memo("check", lambda: self._check(g))
 
+    def observe(self, g, granted, released=False):
+        """Keep a fault visible to the supervisor across our own unlinks.
+        A disconnected graph can look healthy again before the supervisor
+        has even read the fault. Never reuse that grant."""
+        links, carrier = self.check(g)
+        if granted and not (links and carrier):
+            self.grant_fault = True
+        elif released and not granted:
+            self.grant_fault = False
+        return links and not self.grant_fault, carrier
+
     def _check(self, g):
         protect = g.node_id(PROTECT_INPUT)
-        pout = g.node_id(self.protect_out)
         spk = g.node_id(self.speaker)
         sense = g.node_id(self.sense_name) if self.sense else None
-        if protect is None or pout is None or spk is None:
+        want = self.wanted(g)
+        if want is None:
             return False, False
         port_info = {}
         for o in g.of_type("Port"):
             p = o["info"].get("props") or {}
             port_info[o["id"]] = (p.get("node.id"), p.get("audio.channel"))
-        ok = True
-        for _, out_p, in_p in g.links():
+        ok = not self.amps_linked(g) or self.sense_ready(g, want)
+        hardware = set(want)
+        program = {f"AUX{i}" for i in range(self.amps)}
+        for lid, out_p, in_p in g.links():
             on, oc = port_info.get(out_p, (None, None))
             inn, ic = port_info.get(in_p, (None, None))
-            if inn == protect:
-                k = int(ic[3:]) if ic and ic.startswith("AUX") else -1
-                if 0 <= k < self.amps:
-                    # Program: whatever plays into the protect stage is
-                    # protected; only its channel must match, and it must not
-                    # be the sense.
-                    ok &= on != sense and oc == ic
-                else:
-                    ok &= sense is not None and on == sense and oc == f"AUX{k - self.amps}"
-            elif inn == spk:
-                ok &= on == pout and oc == ic
-            elif sense is not None and on == sense:
-                ok = False
-        carrier = unity(g.node_props(protect)) and (sense is None or unity(g.node_props(sense)))
+            if inn == protect and ic in program:
+                # Multiple voicing sources are allowed ahead of protection.
+                ok &= on != sense and oc == ic
+            elif inn in (protect, spk) or (sense is not None and on == sense):
+                # Consume each expected port pair once. Duplicate links can
+                # sum a signal downstream of the limiter.
+                pair = (out_p, in_p)
+                ok &= pair in hardware
+                hardware.discard(pair)
+                ok &= g.objs[lid]["info"].get("state") in (
+                    "init", "negotiating", "allocating", "paused", "active")
+        carrier = (unity(g.node_props(protect), self.amps + self.sense)
+                   and unity(g.node_props(g.node_id(self.protect_out)), self.amps)
+                   and unity(g.node_props(spk), self.amps)
+                   and (sense is None or unity(g.node_props(sense), self.sense)))
         return ok, carrier
 
     def pin_amps_unity(self, g):
@@ -875,7 +931,9 @@ class Session:
         Returns True when a reset was started."""
         spk = g.node_id(self.speaker)
         props = g.node_props(spk) if spk is not None else {}
-        if not props or unity(props):
+        if (not props or unity(props) or self.wanted(g) is None
+                or not isinstance(props.get("channelVolumes"), list)
+                or len(props["channelVolumes"]) < self.amps):
             return False
         now = time.monotonic()
         if now - self.last_unity < 1.0:
@@ -1003,6 +1061,7 @@ class Session:
             if self.idle_since is not None or self.last_play is None:
                 # the first link attempt after idle is not rate-limited
                 self.last_try = -10.0
+                self.last_sense_try = -10.0
             self.last_play = now
             self.idle_since = None
             return True
@@ -1094,21 +1153,34 @@ class Session:
 
     def reconcile(self, g, granted, play=True):
         self._reap()
+        links = g.links()
         # forget unlinks of links that are gone
         if self.unlink_sent:
-            present = {lid for lid, _, _ in g.links()}
+            present = {lid for lid, _, _ in links}
             self.unlink_sent = {k: v for k, v in self.unlink_sent.items() if k in present}
-        want = self.wanted(g)
-        have = {(o, i): lid for lid, o, i in g.links()}
-        if granted and play and want:
-            # A link pw-link could not make is tried again once a second
+        if self.retiring_sense:
+            self.retiring_sense.intersection_update(links)
+        # The grant can still be set on the tick that reports a fault.
+        # Never extend that graph or wait for the next kernel notification.
+        clean = granted and all(self.observe(g, granted))
+        have = {(o, i) for _, o, i in links}
+        if clean and play and not self.retiring_sense:
+            want = self.wanted(g)
+            # Each pw-link runs independently. Wait for the monitor to
+            # confirm the sense links before requesting even one amp link.
+            feedback = not self.sense_ready(g, want)
+            pairs = want[self.amps:] if feedback else want[:self.amps]
             now = time.monotonic()
-            missing = [w for w in want if w not in have]
-            if missing and now - self.last_try >= 1.0:
-                self.last_try = now
+            missing = [w for w in pairs if w not in have]
+            last = self.last_sense_try if feedback else self.last_try
+            if missing and now - last >= 1.0:
+                if feedback:
+                    self.last_sense_try = now
+                else:
+                    self.last_try = now
                 for o, i in missing:
                     self._spawn(("link", o, i), ["pw-link", str(o), str(i)])
-        elif not granted or not play:
+        else:
             # Withdrawn, or nothing plays: take the amps and the sense out of
             # the graph, so the amps' sink is not started again until the
             # next grant. That includes a capture of the amps' monitor: a
@@ -1116,13 +1188,36 @@ class Session:
             # its start without a grant is refused.
             spk = g.node_id(self.speaker)
             sense = g.node_id(self.sense_name) if self.sense else None
+            # In an ambiguous graph detach every matching instance. A
+            # missing speaker node must never match an unknown port owner.
+            def instances(name):
+                return {o["id"] for o in g.of_type("Node")
+                        if (o["info"].get("props") or {}).get("node.name") == name}
+
+            sinks = instances(self.speaker)
+            sources = instances(self.sense_name) if self.sense else set()
             owners = {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in g.of_type("Port")}
+            # Cancel outstanding hardware requests, never the hold. A
+            # request already accepted by PipeWire may still appear on
+            # the monitor and must be removed on the next observation.
+            pending = [p for key, p in self.pending.items() if key[0] == "link" and key[1:] not in have]
+            for child in pending:
+                child.kill()
+            # At clean idle take the amps out first. Removing sense on
+            # the same tick can leave live amp links with no feedback.
+            # Faults and withdrawals must detach everything immediately.
+            keep_sense = clean and (self.amps_linked(g) or bool(pending))
             linked = False
-            for lid, o, i in g.links():
-                if spk in (owners.get(i), owners.get(o)) or (sense is not None and owners.get(o) == sense):
+            for lid, o, i in links:
+                if owners.get(i) in sinks or owners.get(o) in sinks:
                     linked = True
                     self._unlink(lid)
-            if (os.path.exists(SLEEP_HOLD) or not play) and not linked:
+                elif owners.get(o) in sources:
+                    linked = True
+                    if not keep_sense:
+                        self.retiring_sense.add((lid, o, i))
+                        self._unlink(lid)
+            if (os.path.exists(SLEEP_HOLD) or not play) and not linked and not pending:
                 self.suspend_for_sleep(g, (spk, sense))
 
     def hold_links(self, g):
@@ -1157,7 +1252,7 @@ class Session:
             if missing and now - self.last_hold_try >= 1.0:
                 self.last_hold_try = now
                 for o, i in missing:
-                    self._spawn(("link", o, i), ["pw-link", str(o), str(i)])
+                    self._spawn(("hold", o, i), ["pw-link", str(o), str(i)])
         else:
             self.last_hold_try = -10.0
             for lid, _, _ in have:
@@ -1661,7 +1756,7 @@ def main():
         granted = card.granted()
         now = time.monotonic()
         play = s.want(g, now)
-        links, carrier = s.check(g)
+        links, carrier = s.observe(g, granted, card.released)
         amps = s.amps_linked(g)
         reported = s.play_report(g, play, now)
         wiring = s.wiring(g)
@@ -1687,7 +1782,9 @@ def main():
         # while the stage still beats
         s.keep_hold(g, reported or s.reported_play or priming)
         s.reported_play = reported
-        s.pin_amps_unity(g)
+        # Never restore gain under a grant or while detaching a bad graph.
+        if card.released and not amps and not hold_active:
+            s.pin_amps_unity(g)
         s.keep_voicing_volume(g, now)
         quiet = s.is_quiet(g, granted, reported, priming, amps, hold_active)
         if not quiet:

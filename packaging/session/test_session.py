@@ -81,7 +81,7 @@ class FakeGraph(sgs.Graph):
         self.objs[lid] = {
             "id": lid,
             "type": "PipeWire:Interface:Link",
-            "info": {"output-port-id": out_p, "input-port-id": in_p},
+            "info": {"output-port-id": out_p, "input-port-id": in_p, "state": "active"},
         }
         return lid
 
@@ -89,14 +89,14 @@ class FakeGraph(sgs.Graph):
 UNITY = {"volume": 1.0, "mute": False, "channelVolumes": [1.0] * 18}
 
 
-def build(m="j316", carrier=UNITY, linked=True):
-    c = MACHINES[m]
+def build(m="j316", carrier=UNITY, linked=True, config=None):
+    c = config if config is not None else MACHINES[m]
     amps, sense = c["amps"], c["sense"]
     g = FakeGraph()
     voicing = g.node(f"effect_output.{m}-convolver")
     protect = g.node(sgs.PROTECT_INPUT, carrier)
-    pout = g.node(f"sgv2.protect.{m}.out")
-    spk = g.node(f"sgv2.speaker.{m}")
+    pout = g.node(f"sgv2.protect.{m}.out", dict(UNITY, channelVolumes=[1.0] * amps))
+    spk = g.node(f"sgv2.speaker.{m}", dict(UNITY, channelVolumes=[1.0] * amps))
     sn = g.node(f"sgv2.sense.{m}", UNITY) if sense else None
     p = {
         "v": [g.port(voicing, "out", f"AUX{i}") for i in range(amps)],
@@ -125,7 +125,7 @@ class Checks(unittest.TestCase):
             g, _, s = build(m)
             self.assertEqual(s.check(g), (True, True), m)
 
-    def test_missing_links_are_silence_not_a_fault(self):
+    def test_pre_grant_graph_without_hardware_links_is_allowed(self):
         g, _, s = build(linked=False)
         self.assertEqual(s.check(g), (True, True))
 
@@ -173,6 +173,13 @@ class Checks(unittest.TestCase):
             dict(UNITY, mute=True),
             dict(UNITY, volume=0.5),
             dict(UNITY, channelVolumes=[1.0] * 17 + [0.9]),
+            dict(UNITY, softVolumes=[1.0] * 17 + [1.5]),
+            dict(UNITY, softMute=True),
+            dict(UNITY, softVolumes=[]),
+            dict(UNITY, channelVolumes=[]),
+            dict(UNITY, channelVolumes=[1.0]),
+            dict(UNITY, volume=None),
+            {"mute": False},
             {},
         ):
             g, _, s = build(carrier=bad)
@@ -182,6 +189,122 @@ class Checks(unittest.TestCase):
         g, _, s = build()
         del g.objs[g.node_id(f"sgv2.speaker.j316")]
         self.assertEqual(s.check(g), (False, False))
+
+    def test_missing_sense_node_is_not_a_senseless_machine(self):
+        for linked in (True, False):
+            g, _, s = build(linked=linked)
+            del g.objs[g.node_id(s.sense_name)]
+            self.assertEqual(s.check(g), (False, False))
+
+    def test_each_j715_feedback_wire_is_required_while_feeding_the_amps(self):
+        for channel in range(12):
+            with self.subTest(channel=channel):
+                g, p, s = build("j715", config={"amps": 6, "sense": 12})
+                self.assertEqual(s.check(g), (True, True))
+                lid = next(lid for lid, o, _ in g.links() if o == p["sense"][channel])
+                del g.objs[lid]
+                self.assertFalse(s.check(g)[0])
+                # A grant can still read 1 before the supervisor sees the fault.
+                commands = []
+                s._spawn = lambda _, argv: commands.append(argv)
+                s.reconcile(g, True, True)
+                self.assertTrue(commands)
+                self.assertTrue(all(a[:2] == ["pw-link", "-d"] for a in commands))
+
+    def test_duplicate_and_unusable_hardware_links_fail_closed(self):
+        for kind in ("pout", "sense"):
+            for change in ("duplicate", "error", "unlinked", "unknown", None):
+                with self.subTest(kind=kind, change=change):
+                    g, p, s = build()
+                    lid, o, i = next(link for link in g.links() if link[1] == p[kind][0])
+                    if change == "duplicate":
+                        g.link(o, i)
+                    else:
+                        g.objs[lid]["info"]["state"] = change
+                    self.assertFalse(s.check(g)[0])
+
+    def test_amp_gain_after_the_limiter_must_also_be_unity(self):
+        for gain in (1.5, 0.5, float("nan")):
+            g, _, s = build()
+            g.node_props(g.node_id(s.speaker))["volume"] = gain
+            self.assertEqual(s.check(g), (True, False))
+
+    def test_protect_output_volume_cannot_change_the_limited_signal(self):
+        for change in ({"volume": 1.5}, {"softMute": True}, {"softVolumes": [1.0] * 5 + [1.1]},
+                       {"channelVolumes": []}, {"channelVolumes": [1.0] * 5}):
+            with self.subTest(change=change):
+                g, _, s = build("j715", config={"amps": 6, "sense": 12})
+                props = g.node_props(g.node_id(s.protect_out))
+                props.update(change)
+                self.assertEqual(s.check(g), (True, False))
+                removed = []
+                s._unlink = removed.append
+                s.reconcile(g, True, False)
+                self.assertEqual(len(removed), 18)
+                self.assertTrue(s.grant_fault)
+
+    def test_passive_feedback_cannot_stay_paused_while_output_is_active(self):
+        g, p, s = build("j715", config={"amps": 6, "sense": 12})
+        for lid, o, _ in g.links():
+            if o in p["sense"] or o in p["pout"]:
+                g.objs[lid]["info"]["state"] = "paused"
+        self.assertEqual(s.check(g), (True, True))
+        first = next(lid for lid, o, _ in g.links() if o == p["pout"][0])
+        g.objs[first]["info"]["state"] = "active"
+        self.assertFalse(s.check(g)[0])
+        for o in p["sense"]:
+            self.assertFalse(s.check(g)[0])
+            lid = next(lid for lid, output, _ in g.links() if output == o)
+            g.objs[lid]["info"]["state"] = "active"
+        self.assertEqual(s.check(g), (True, True))
+
+    def test_ambiguous_hardware_nodes_fail_closed(self):
+        for name in (sgs.PROTECT_INPUT, "sgv2.protect.j316.out", "sgv2.sense.j316", "sgv2.speaker.j316"):
+            g, _, s = build()
+            g.node(name, UNITY)
+            self.assertEqual(s.check(g), (False, False))
+
+    def test_duplicated_port_names_cannot_supply_an_unambiguous_mapping(self):
+        for role in ("spk", "sense", "pin", "pout"):
+            g, p, s = build(linked=False)
+            props = g.objs[p[role][0]]["info"]["props"]
+            g.port(props["node.id"], props["port.direction"], props["audio.channel"])
+            self.assertIsNone(s.wanted(g))
+            self.assertEqual(s.check(g), (False, False))
+
+    def test_faulty_graph_never_gets_new_hardware_links_on_an_old_grant(self):
+        g, p, s = build(linked=False)
+        foreign = g.link(p["v"][0], p["spk"][0])
+        commands = []
+        s._spawn = lambda _, argv: commands.append(argv)
+        s.reconcile(g, True, True)
+        self.assertTrue(commands)
+        self.assertTrue(all(a[:2] == ["pw-link", "-d"] for a in commands))
+        del g.objs[foreign]
+        commands.clear()
+        self.assertEqual(s.check(g), (True, True))
+        self.assertFalse(s.observe(g, False, released=False)[0])
+        self.assertFalse(s.observe(g, True)[0])
+        s.reconcile(g, True, True)
+        self.assertEqual(commands, [])
+        self.assertTrue(s.observe(g, False, released=True)[0])
+        s.reconcile(g, True, True)
+        self.assertEqual(len(commands), len(p["sense"]))
+
+    def test_detach_both_ambiguous_sinks_but_leave_unknown_ports_alone(self):
+        g, p, s = build(linked=False)
+        extra = g.node(s.speaker, UNITY)
+        port = g.port(extra, "in", "AUX0")
+        bad = [g.link(p["pout"][0], spk) for spk in (p["spk"][0], port)]
+        g.link(4000, 4001)
+        removed = []
+        s._unlink = removed.append
+        s.reconcile(g, True)
+        self.assertCountEqual(removed, bad)
+        del g.objs[extra], g.objs[g.node_id(s.speaker)]
+        removed.clear()
+        s.reconcile(g, True)
+        self.assertEqual(removed, [])
 
     def test_wanted_links_are_channel_for_channel(self):
         g, p, s = build(linked=False)
@@ -274,7 +397,8 @@ class AmpsUnity(unittest.TestCase):
         self.assertIn("mute: false", ran[0][4])
 
     def test_unity_or_unknown_amps_volume_is_left_alone(self):
-        for props in ({"volume": 1.0, "mute": False, "channelVolumes": [1.0] * 6}, {}, None):
+        for props in ({"volume": 1.0, "mute": False, "channelVolumes": [1.0] * 6}, {}, None,
+                      {"channelVolumes": None}, {"channelVolumes": [0.5]}):
             started, _, ran, _ = self._run(props)
             self.assertFalse(started, props)
             self.assertEqual(ran, [], props)
@@ -708,19 +832,72 @@ class Idle(unittest.TestCase):
         return ran
 
     def test_granted_but_idle_unlinks_the_amps_and_the_sense_then_suspends_them(self):
-        c = MACHINES["j616"]
         g, p, s = build("j616", linked=True)
-        ran = self._reconcile(g, s, True, False)
-        self.assertEqual(len(ran), c["amps"] + c["sense"], ran)
-        self.assertTrue(all(a[:2] == ["pw-link", "-d"] for a in ran), ran)
+        for ports in (p["pout"], p["sense"]):
+            links = [lid for lid, o, _ in g.links() if o in ports]
+            self.assertTrue(links)
+            # The monitor can show one removal at a time. The supervisor
+            # must never see our own orderly teardown as a broken path.
+            while links:
+                ran = self._reconcile(g, s, True, False)
+                self.assertCountEqual(ran, [["pw-link", "-d", str(lid)] for lid in links])
+                del g.objs[links.pop()]
+                self.assertEqual(s.observe(g, True), (True, True))
         # once nothing is linked: both nodes get the Suspend command
-        g, p, s = build("j616", linked=False)
         for n in ("sgv2.speaker.j616", "sgv2.sense.j616"):
             g.objs[g.node_id(n)]["info"]["state"] = "idle"
         ran = self._reconcile(g, s, True, False)
         self.assertEqual(sorted(a[2] for a in ran),
                          sorted(str(g.node_id(n)) for n in ("sgv2.speaker.j616", "sgv2.sense.j616")))
         self.assertTrue(all(a[:2] == ["pw-cli", "send-command"] and a[3] == "Suspend" for a in ran), ran)
+
+    def test_restart_never_connects_amps_to_sense_links_being_removed(self):
+        g, p, s = build("j715", config={"amps": 6, "sense": 12})
+        self._reconcile(g, s, True, False)
+        for lid, o, _ in g.links():
+            if o in p["pout"]:
+                del g.objs[lid]
+        sense = [lid for lid, o, _ in g.links() if o in p["sense"]]
+        self._reconcile(g, s, True, False)
+        while sense:
+            ran = self._reconcile(g, s, True, True)
+            self.assertCountEqual(ran, [["pw-link", "-d", str(lid)] for lid in sense])
+            del g.objs[sense.pop()]
+        ran = self._reconcile(g, s, True, True)
+        self.assertEqual(ran, [["pw-link", str(o), str(i)] for o, i in s.wanted(g)[6:]])
+        self.assertFalse(s.grant_fault)
+
+    def test_withdrawal_during_idle_does_not_wait_for_amp_unlinks(self):
+        g, p, s = build("j715", config={"amps": 6, "sense": 12})
+        self.assertEqual(len(self._reconcile(g, s, True, False)), 6)
+        ran = self._reconcile(g, s, False, False)
+        hardware = p["sense"] + p["pout"]
+        self.assertCountEqual(ran, [["pw-link", "-d", str(lid)] for lid, o, _ in g.links() if o in hardware])
+
+    def test_cancel_pending_hardware_links_on_withdrawal_but_leave_hold_running(self):
+        class Pending:
+            killed = False
+
+            def poll(self):
+                return -9 if self.killed else None
+
+            def kill(self):
+                self.killed = True
+
+        g, p, s = self.with_hold()
+        s._spawn = lambda key, argv: s.pending.setdefault(key, Pending())
+        s.keep_hold(g, True)
+        s.reconcile(g, True)
+        s.reconcile(g, False)
+        self.assertEqual(len(s.pending), len(p["sense"]) + len(p["hold"]))
+        for key, child in s.pending.items():
+            self.assertEqual(child.killed, key[1] in p["sense"])
+        # A pw-link request may already have reached the server.
+        late = g.link(p["sense"][0], p["pin"][s.amps])
+        removed = []
+        s._unlink = removed.append
+        s.reconcile(g, False)
+        self.assertEqual(removed, [late])
 
     def test_a_capture_of_the_amps_is_unlinked_until_the_grant(self):
         g, p, s = build("j616", linked=False)
@@ -743,15 +920,25 @@ class Idle(unittest.TestCase):
         # it is not a fault either way
         self.assertEqual(s.check(g), (True, True))
 
-    def test_granted_and_playing_links_and_playing_alone_never_does(self):
-        c = MACHINES["j616"]
-        g, p, s = build("j616", linked=False)
-        ran = self._reconcile(g, s, True, True)
-        self.assertEqual(len(ran), c["amps"] + c["sense"], ran)
-        self.assertTrue(all(a[0] == "pw-link" and a[1] != "-d" for a in ran), ran)
-        g, p, s = build("j616", linked=False)
-        ran = self._reconcile(g, s, False, True)
-        self.assertEqual(ran, [])
+    def test_grant_links_feedback_before_amps_even_if_pw_link_returns_early(self):
+        for m, c in [*MACHINES.items(), ("j715", {"amps": 6, "sense": 12})]:
+            with self.subTest(machine=m):
+                g, p, s = build(m, linked=False, config=c)
+                self.assertEqual(self._reconcile(g, s, False, True), [])
+                if c["sense"]:
+                    feedback = list(zip(p["sense"], p["pin"][c["amps"]:]))
+                    ran = self._reconcile(g, s, True, True)
+                    self.assertEqual(ran, [["pw-link", str(o), str(i)] for o, i in feedback])
+                    for o, i in feedback:
+                        self.assertEqual(self._reconcile(g, s, True, True), [])
+                        lid = g.link(o, i)
+                    # The final link is still negotiating. Its presence alone is insufficient.
+                    g.objs[lid]["info"]["state"] = "negotiating"
+                    self.assertEqual(self._reconcile(g, s, True, True), [])
+                    g.objs[lid]["info"]["state"] = "paused"
+                # Don't wait out the sense retry timer to start the next phase.
+                ran = self._reconcile(g, s, True, True)
+                self.assertEqual(ran, [["pw-link", str(o), str(i)] for o, i in zip(p["pout"], p["spk"])])
 
     def test_the_report_carries_play(self):
         import tempfile
@@ -1992,6 +2179,29 @@ class CardAccess(unittest.TestCase):
             self._patched(read=(sgs.os, "read", lambda fd, n: b""))
             self.assertTrue(card.drain())
             self.assertIsNone(card.fd)
+
+    def test_only_an_observed_zero_proves_grant_release(self):
+        value = [0]
+
+        def fake_ioctl(fd, req, arg):
+            if req == sgs._ELEM_READ:
+                if value[0] is None:
+                    raise OSError(errno.EAGAIN, "Try again")
+                struct.pack_into("q", arg, 72, value[0])
+            return 0
+
+        self._patched(ioctl=(sgs.fcntl, "ioctl", fake_ioctl))
+        with tempfile.TemporaryDirectory() as td:
+            card, _ = self._gone_card(td, fake_ioctl)
+            try:
+                for v in (0, None, 1, 2, 0):
+                    value[0] = v
+                    self.assertEqual(card.granted(), v == 1)
+                    self.assertEqual(card.released, v == 0)
+            finally:
+                card.close()
+            self.assertFalse(card.granted())
+            self.assertFalse(card.released)
 
     def test_an_unreadable_card_closes_the_control(self):
         real_ioctl = sgs.fcntl.ioctl
