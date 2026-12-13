@@ -367,7 +367,7 @@ class SwitchSafety(unittest.TestCase):
             report = {"machine": {"speaker_dev": 7, "sense_dev": 9, "speaker_pcm": 2, "sense_pcm": 4}}
             errors = ["register mismatch"] if fault == "registers" else []
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch.object(sgsc, "MARKER", os.path.join(tmp, "active")), \
+                    mock.patch.object(sgsc, "MARKER", os.path.join(tmp, "runtime", "active")), \
                     mock.patch.object(sgsc, "pcm_state", return_value="closed"), \
                     mock.patch.object(sgsc, "check_registers", return_value=(errors, {})), \
                     mock.patch.object(sgsc, "Control", return_value=ctl) as owner, \

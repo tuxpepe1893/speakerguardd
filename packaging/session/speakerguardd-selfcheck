@@ -43,7 +43,9 @@ with the graph when it passed.
 
 A board without V/I sense has no switch test (its check is static) and is
 never deferred. Runs take an exclusive lock (selfcheck.lock in the state
-directory), so the two units never overlap.
+directory). A second, machine-wide lock excludes checks with private state.
+An interrupted or failed active check leaves its session hold in place for
+review. A later invocation cannot adopt or clear that marker.
 
 1. **Derive** the wiring (wiring.py) from the device tree and the tuning's
    graph (`aurora-speaker-tuning dump --json` on the same source the
@@ -116,6 +118,7 @@ speakers stay at the kernel's own limit; reason on stderr), 2 cannot run
 "detail"}]}.
 """
 import argparse
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -125,6 +128,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -1151,6 +1155,58 @@ def set_deferred(path, text=None):
     write_atomic(path, text)
 
 
+@contextlib.contextmanager
+def marker_directory():
+    """Create a searchable runtime directory even under the upgrade tool's 077 umask."""
+    directory = os.path.dirname(MARKER)
+    try:
+        os.mkdir(directory, 0o755)
+    except FileExistsError:
+        created = False
+    else:
+        created = True
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if created:
+            os.fchmod(fd, 0o755)
+        require_runtime_file(fd, directory, stat.S_IFDIR | 0o755)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def require_runtime_file(fd, path, mode):
+    info = os.fstat(fd)
+    if (info.st_uid != os.geteuid() or info.st_mode != mode
+            or (stat.S_ISREG(mode) and info.st_nlink != 1)
+            or not os.path.samestat(info, os.lstat(path))):
+        raise wiring.Refused(f"unsafe or replaced self-check path: {path}")
+
+
+@contextlib.contextmanager
+def machine_lock():
+    # The units may use different state roots. Hold a common lock outside
+    # their RuntimeDirectory, including while considering any cached pass.
+    path = os.path.dirname(MARKER) + ".lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        require_runtime_file(fd, path, stat.S_IFREG | 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise wiring.Refused("another self-check owns the machine lock") from None
+        with marker_directory() as directory:
+            try:
+                os.stat(os.path.basename(MARKER), dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise wiring.Refused("existing self-check marker, review pending recovery")
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_run(args):
     """`run`, under an exclusive lock on the state directory: the
     before-login and after-login units never run the check at the same time,
@@ -1159,7 +1215,12 @@ def cmd_run(args):
     fd = os.open(os.path.join(args.state, "selfcheck.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return run_locked(args)
+        try:
+            with machine_lock():
+                return run_locked(args)
+        except (OSError, wiring.Refused) as e:
+            log(f"self-check refused: {e}")
+            return 1
     finally:
         os.close(fd)
 
@@ -1261,13 +1322,7 @@ def run_locked(args):
                 # may have grown since the run before login, as sound modules
                 # load on demand) is what activate waits for.
                 set_deferred(args.deferred, deferral_text(rec, kernel))
-            try:
-                errs += active(idx, card, w, report, args)
-            finally:
-                try:
-                    os.unlink(MARKER)
-                except OSError:
-                    pass
+            errs += active(idx, card, w, report, args)
         else:
             # Fail closed: a method no branch proves is never a pass.
             errs.append(f"no check proves a {w['method']!r} wiring")
@@ -1331,27 +1386,54 @@ def static(w, report):
 
 
 def active(idx, card, w, report, args=None):
-    """The hardware half: registers, then the silent switch test."""
+    """Hold the session across the switch, including release and restoration."""
+    directory, name = os.path.split(MARKER)
+    with marker_directory() as dfd:
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                     0o600, dir_fd=dfd)
+        try:
+            text = f"{os.getpid()}\n".encode()
+            if os.write(fd, text) != len(text):
+                raise wiring.Refused("incomplete self-check marker")
+            os.fchmod(fd, 0o644)
+
+            def owned():
+                require_runtime_file(dfd, directory, stat.S_IFDIR | 0o755)
+                require_runtime_file(fd, MARKER, stat.S_IFREG | 0o644)
+                if os.pread(fd, len(text) + 1, 0) != text:
+                    raise wiring.Refused("self-check marker changed")
+
+            owned()
+            errors = _active(idx, card, w, report, args, owned)
+            owned()
+            if not errors:
+                os.unlink(name, dir_fd=dfd)
+            return errors
+        finally:
+            os.close(fd)
+
+
+def _active(idx, card, w, report, args, owned):
     errs = []
     spk, sense = (report["machine"][key] for key in ("speaker_dev", "sense_dev"))
     # The session helper links nothing while the check runs; a speaker sink
     # PipeWire still holds from before closes once its session manager
     # suspends it (5 s idle by default).
     pcms = ((spk, "p"), (sense, "c")) if w["sense"] else ((spk, "p"),)
-    os.makedirs(os.path.dirname(MARKER), exist_ok=True)
-    write_atomic(MARKER, f"{os.getpid()}\n")
     deadline = time.monotonic() + PCM_WAIT_S
     while any(pcm_state(idx, dev, d) != "closed" for dev, d in pcms):
         if time.monotonic() > deadline:
             busy = [f"pcm{dev}{d}" for dev, d in pcms if pcm_state(idx, dev, d) != "closed"]
             raise wiring.Refused(f"{', '.join(busy)} stayed in use for {PCM_WAIT_S} s; the self-check needs it to itself")
         time.sleep(0.2)
+    owned()
     reg_errs, regs = check_registers(w)
     report["registers"] = regs
     if reg_errs:
         return reg_errs
     mux = "Speaker Playback Mux"
     old_mux = None
+    owned()
     ctl = Control(idx, switch=getattr(args, "switch_interface", False))
     try:
         if ctl.hold(mux, optional=True):
@@ -1359,6 +1441,7 @@ def active(idx, card, w, report, args=None):
             ctl.set_route(mux, secondary)
         runs = {}
         report["runs"] = runs
+        owned()
         sense_errs, fmt = check_sense(ctl, idx, card, (spk, sense), w, runs, pcm_widths(report.get("machine")))
         errs += sense_errs
         report["speaker_format"] = fmt

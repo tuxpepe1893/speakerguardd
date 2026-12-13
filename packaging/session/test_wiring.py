@@ -13,6 +13,8 @@ import re
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +48,134 @@ def remap(w, unit=None, swap_vi=False):
     out["sense_ports"] = [s["port"] for s in out["sense"]]
     out["hash"] = wiring.wiring_hash(out)
     return out
+
+
+class SharedSelfcheckMarker(unittest.TestCase):
+    """Use separate state trees under one temporary, simulated runtime."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.marker = self.root / "runtime" / "active"
+        self.patch("MARKER", str(self.marker))
+        self.patch("log", mock.Mock())
+        self.switch = self.patch("_active", mock.Mock(return_value=[]))
+        # Forbid access even if the marker checks are moved into the switch.
+        for name in ("pcm_state", "check_registers", "Control", "check_sense"):
+            self.patch(name, mock.Mock(side_effect=AssertionError(name)))
+        self.first = SimpleNamespace(state=str(self.root / "private"))
+        self.second = SimpleNamespace(state=str(self.root / "service"))
+
+    def patch(self, name, value):
+        patcher = mock.patch.object(sgsc, name, value)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def run_switch(self):
+        return sgsc.active(1, "fake", {"sense": True}, {}, self.first)
+
+    def test_hold_visible_under_private_umask_and_removed_only_on_success(self):
+        def inspect(*args):
+            self.assertEqual(self.marker.parent.stat().st_mode & 0o7777, 0o755)
+            self.assertEqual(self.marker.stat().st_mode & 0o7777, 0o644)
+            self.assertEqual(self.marker.read_text(), f"{os.getpid()}\n")
+            return []
+
+        self.switch.side_effect = inspect
+        previous = os.umask(0o077)
+        try:
+            with sgsc.machine_lock():
+                self.assertEqual(self.run_switch(), [])
+            self.assertFalse(self.marker.exists())
+        finally:
+            os.umask(previous)
+        self.switch.assert_called_once()
+
+    def test_cross_state_lock_blocks_before_and_during_switch(self):
+        def second():
+            self.assertEqual(sgsc.cmd_run(self.second), 1)
+
+        def active(*args):
+            marker = self.marker.stat()
+            second()
+            self.assertTrue(os.path.samestat(marker, self.marker.stat()))
+            return []
+
+        def first(args):
+            self.assertIs(args, self.first)
+            second()
+            self.assertEqual(self.run_switch(), [])
+            return 0
+
+        self.switch.side_effect = active
+        with mock.patch.object(sgsc, "run_locked", side_effect=first) as run:
+            self.assertEqual(sgsc.cmd_run(self.first), 0)
+        run.assert_called_once_with(self.first)
+        self.switch.assert_called_once()
+        self.assertFalse(self.marker.exists())
+
+    def test_ambiguous_or_aborted_switch_leaves_recovery_hold(self):
+        for errors in (["restore failed"], wiring.Refused("failed")):
+            with self.subTest(errors=errors), mock.patch.object(sgsc, "run_locked") as run:
+                self.switch.side_effect = [errors]
+                if isinstance(errors, Exception):
+                    with self.assertRaises(wiring.Refused):
+                        self.run_switch()
+                else:
+                    self.assertEqual(self.run_switch(), errors)
+                self.assertEqual(sgsc.cmd_run(self.second), 1)
+                run.assert_not_called()
+                self.assertEqual(self.marker.read_text(), f"{os.getpid()}\n")
+                self.marker.unlink()
+
+    def test_stale_or_symlink_marker_never_adopted(self):
+        self.marker.parent.mkdir()
+        self.marker.parent.chmod(0o755)
+        with mock.patch.object(sgsc, "run_locked") as run:
+            for symlink in (False, True):
+                with self.subTest(symlink=symlink):
+                    if symlink:
+                        self.marker.symlink_to("missing")
+                    else:
+                        self.marker.write_text("stale\n")
+                    before = self.marker.lstat()
+                    self.assertEqual(sgsc.cmd_run(self.first), 1)
+                    with self.assertRaises(FileExistsError):
+                        self.run_switch()
+                    self.assertTrue(os.path.samestat(before, self.marker.lstat()))
+                    self.marker.unlink()
+            run.assert_not_called()
+        self.switch.assert_not_called()
+
+    def test_unsafe_runtime_directory_refused_without_repair(self):
+        directory = self.marker.parent
+        directory.mkdir()
+        with mock.patch.object(sgsc, "run_locked") as run:
+            for mode in (0o700, 0o775, 0o777):
+                directory.chmod(mode)
+                self.assertEqual(sgsc.cmd_run(self.first), 1)
+                self.assertEqual(directory.stat().st_mode & 0o7777, mode)
+            directory.rmdir()
+            directory.symlink_to(self.root)
+            self.assertEqual(sgsc.cmd_run(self.first), 1)
+            self.assertFalse(self.marker.exists())
+            run.assert_not_called()
+
+    def test_replaced_or_edited_marker_cannot_be_removed(self):
+        def replace(*args):
+            if change == "replace":
+                self.marker.unlink()
+            self.marker.write_text("different\n")
+            self.marker.chmod(0o644)
+            return []
+
+        self.switch.side_effect = replace
+        for change in ("replace", "edit"):
+            with self.subTest(change=change), self.assertRaises(wiring.Refused):
+                self.run_switch()
+            self.assertEqual(self.marker.read_text(), "different\n")
+            self.marker.unlink()
 
 
 class OwnerSenseWrites(unittest.TestCase):
@@ -185,7 +315,7 @@ class MuxAndFirstGrant(unittest.TestCase):
             patches = {
                 "pcm_state": lambda *args: "closed", "check_registers": lambda w: ([], {}),
                 "Control": Control, "amixer": mock.Mock(side_effect=AssertionError), "check_sense": check_sense,
-                "format_errors": lambda *args: [], "MARKER": os.path.join(tmp, "active"),
+                "format_errors": lambda *args: [], "MARKER": os.path.join(tmp, "runtime", "active"),
             }
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(sgsc, name, value))
@@ -727,7 +857,7 @@ class RestoreCommand(unittest.TestCase):
                 "pcm_state": lambda *args: "closed", "check_registers": lambda w: ([], {}),
                 "Control": Control, "Streams": Streams, "switch_get": get, "switch_set": put,
                 "amixer": lambda *args: types.SimpleNamespace(returncode=1, stdout=""),
-                "MARKER": os.path.join(tmp, "active"),
+                "MARKER": os.path.join(tmp, "runtime", "active"),
             }
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(sgsc, name, value))
@@ -741,7 +871,8 @@ class RestoreCommand(unittest.TestCase):
             self.assertTrue(state["stopped"])
             self.assertTrue(state["closed"])
             self.assertEqual(state["restored"], names)
-            self.assertFalse(os.path.exists(sgsc.MARKER))
+            # Keep the session hold for review on uncertain restoration.
+            self.assertEqual(os.path.exists(sgsc.MARKER), bool(fault))
             self.assertEqual(len(report["runs"]), 1 + (sgsc.switch_codes(len(names))[0] or len(names)))
             if fault:
                 self.assertEqual(status, 1, (fault, report))
@@ -2255,7 +2386,8 @@ class Deferral(unittest.TestCase):
             return []
         uname = os.uname()
         fake = mock.Mock(release=kernel, sysname=uname.sysname, nodename=uname.nodename)
-        with mock.patch.object(sgsc, "lv2_shadows", return_value=self.shadows), \
+        with mock.patch.object(sgsc, "MARKER", os.path.join(self.d, "runtime", "active")), \
+                mock.patch.object(sgsc, "lv2_shadows", return_value=self.shadows), \
                 mock.patch.object(sgsc, "derive_live", return_value=(self.hw, self.w, self.desc, [])), \
                 mock.patch.object(sgsc, "blob_rate", return_value=self.w["rate"]), \
                 mock.patch.object(sgsc, "audio_of", return_value=audio), \

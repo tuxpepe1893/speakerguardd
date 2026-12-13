@@ -434,6 +434,117 @@ class Provision(Base):
         self.assertEqual(self.run_(bundle=os.path.join(self.t, "a b")), 1)
 
 
+class PrivateJ715(Base):
+    """Exercise the real card and PCM parsers using a synthetic out-of-root card."""
+
+    def setUp(self):
+        super().setUp()
+        self.board("j715")
+        self.ctl({"board": "j715", "aid": "AID38"})
+        self.bundle = os.path.join(self.t, "bundle")
+        os.mkdir(self.bundle, 0o700)
+        sysfs = os.path.join(self.t, "sys")
+        proc = os.path.join(self.t, "asound")
+        self.card = os.path.join(proc, "card4")
+        os.makedirs(os.path.join(sysfs, "card4", "device"))
+        os.symlink(os.path.join(self.dt, "sound"), os.path.join(sysfs, "card4", "device", "of_node"))
+        open(os.path.join(sysfs, "card4", "controlC4"), "w").close()
+        for pcm, name in (("pcm9p", "Secondary (*)"), ("pcm7c", "Speaker Sense")):
+            os.makedirs(os.path.join(self.card, pcm))
+            with open(os.path.join(self.card, pcm, "info"), "w") as f:
+                f.write(f"id: {name}\n")
+        with open(os.path.join(self.card, "id"), "w") as f:
+            f.write("AppleJ715\n")
+        with open(os.path.join(proc, "cards"), "w") as f:
+            f.write(" 4 [AppleJ715      ]: macaudio - MacBook Air J715\n")
+        self.patch(prov, "DT", self.dt)
+        self.patch(prov, "LIVE_ASOUND", proc)
+        self.patch(prov, "tuning_cli", lambda args: self.cli)
+        self.patch(prov, "resolve_seat_user", lambda *a, **kw: (ME.pw_name, "seat0"))
+        find = self.saved[prov, "find_card"]
+        def find_fixture(hw, want, wait, **kw):
+            self.assertEqual(kw, {"dt": self.dt, "proc": proc})
+            return find(hw, want, wait, sysfs=sysfs, **kw)
+        self.patch(prov, "find_card", find_fixture)
+        self.patch(prov.wiring, "speaker_devices", self.saved[prov.wiring, "speaker_devices"])
+        read_dt = prov.wiring.read_dt
+        self.patch(prov.wiring, "read_dt", lambda dt: read_dt(dt, sysfs=os.path.join(self.t, "i2c")))
+        self.unrelated = mock.Mock(side_effect=AssertionError("unexpected provisioning action"))
+        for name in ("mic_step", "spatial_step", "speaker_route", "ensure_pipewire_graph_requirement", "user_systemctl"):
+            self.patch(prov, name, self.unrelated)
+
+    def private(self, **changes):
+        options = dict(private_speaker_card=4, force=True, bundle=self.bundle, etc="/etc",
+                       tuning_cli="aurora-speaker-tuning")
+        options.update(changes)
+        with mock.patch.dict(os.environ, SGV2_PROVISION_ROOT=""):
+            return self.run_(**options)
+
+    def test_live_metadata_with_private_outputs(self):
+        import gen
+        self.assertEqual(self.private(), 0)
+        self.unrelated.assert_not_called()
+        report = self.record()
+        self.assertEqual((report["card"], report["speaker_dev"], report["sense_dev"]), ("AppleJ715", 9, 7))
+        self.assertFalse(os.path.exists(self.p.proc_asound))
+        self.assertIn("--card AppleJ715 --pcm 9 ", prov.read_kv(self.p.conf)["SGV2_ARGS"])
+        with open(os.path.join(self.p.raw, gen.RAW_RULES)) as f:
+            rules = f.read()
+        self.assertIn("MacBook Air J715", rules)
+        self.assertIn("asahi.hide-device = true", rules)
+        self.assertEqual(self.private(), 1)  # never reuse the previous root
+        self.assertEqual(self.record(), report)
+
+    def test_refuse_unsafe_layout_before_compilation(self):
+        for change in (dict(root=""), dict(force=False), dict(bundle=""), dict(dt="/other"),
+                       dict(private_speaker_card=-1), dict(bundle=self.t)):
+            with self.subTest(change=change):
+                self.assertEqual(self.private(**change), 1)
+        os.symlink(self.t, self.root)
+        self.assertEqual(self.private(), 1)
+        self.assertEqual(self.calls(), [])
+        self.unrelated.assert_not_called()
+
+    def test_wrong_card_or_missing_sense_refuses(self):
+        for fault in ("index", "card", "sense", "extra", "changed"):
+            with self.subTest(fault=fault):
+                if fault == "card":
+                    with open(os.path.join(self.card, "id"), "w") as f:
+                        f.write("AppleJack\n")
+                if fault == "sense":
+                    os.rename(os.path.join(self.card, "pcm7c"), os.path.join(self.card, "absent"))
+                if fault == "extra":
+                    os.mkdir(os.path.join(self.card, "pcm8p"))
+                    with open(os.path.join(self.card, "pcm8p", "info"), "w") as f:
+                        f.write("id: Other\n")
+                with contextlib.ExitStack() as stack:
+                    if fault == "changed":
+                        stack.enter_context(mock.patch.object(prov, "find_card",
+                                                              side_effect=[(4, "AppleJ715"), (5, "AppleJ715")]))
+                    self.assertEqual(self.private(private_speaker_card=3 if fault == "index" else 4), 1)
+                self.assertFalse(os.path.exists(self.p.params))
+                self.assertFalse(os.path.exists(self.p.conf))
+                self.unrelated.assert_not_called()
+                shutil.rmtree(self.root)
+                if fault == "card":
+                    with open(os.path.join(self.card, "id"), "w") as f:
+                        f.write("AppleJ715\n")
+                if fault == "sense":
+                    os.rename(os.path.join(self.card, "absent"), os.path.join(self.card, "pcm7c"))
+                if fault == "extra":
+                    shutil.rmtree(os.path.join(self.card, "pcm8p"))
+
+    def test_cli_refuses_redirects_and_unrelated_commands(self):
+        for argv in (["run", "--private-speaker-card", "4", "--force", "--bundle", self.bundle],
+                     ["status", "--private-speaker-card", "4", "--root", self.root],
+                     ["session-verify"], ["session-verify", "--root", self.root]):
+            with self.subTest(argv=argv), mock.patch.object(sys, "argv", ["provision", *argv]), \
+                    mock.patch.dict(os.environ, SGV2_PROVISION_ROOT=self.root), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exitcode:
+                prov.main()
+            self.assertEqual(exitcode.exception.code, 2)
+
+
 class SeatMovesMeanwhile(Base):
     def test_seat0_changing_during_the_wait_for_the_card(self):
         me = pwd.getpwuid(os.getuid()).pw_name
@@ -2177,6 +2288,65 @@ class SessionStopStart(unittest.TestCase):
             self.assertEqual(m.verbs(), ["stop"])
             self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
 
+    def test_session_verification_observes_all_units_and_preserves_recovery(self):
+        replies = [self.reply("7\n"), self.reply(self.LOGIN)] * 4
+        with self.switch(replies) as (m, args):
+            self.assertEqual(prov.cmd_session_stop(args, self.p), 0)
+            before = os.lstat(self.p.session_stopped)
+            m.calls.clear()
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 0)
+            self.assertEqual(m.verbs(), [])
+            self.assertEqual(len(m.calls), 1)
+            self.assertEqual(m.calls[0][1][-len(self.ALL):], self.ALL)
+            self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+            after = os.lstat(self.p.session_stopped)
+            self.assertEqual((before.st_ino, before.st_ctime_ns), (after.st_ino, after.st_ctime_ns))
+
+    def test_session_verification_refuses_restarted_socket_missing_manager_or_record(self):
+        seat = ("u", "1000", "7", "123")
+        args = types.SimpleNamespace()
+        with self.manager(FakeUserManager(active=())) as m, mock.patch.object(prov, "switch_seat", return_value=seat):
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            self.assertFalse(os.path.exists(self.p.graph))
+            with prov.host_lock(self.p):
+                pass
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            prov.session_stop(self.p, "u", login="1000:7:123")
+            for unit in self.ALL:
+                with self.subTest(unit=unit):
+                    m.state[unit] = "active"
+                    self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+                    m.state[unit] = "inactive"
+            m.session = False
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            m.session = True
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 0)
+            self.assertEqual(m.verbs(), [])
+            self.assertEqual(prov.read_kv(self.p.session_stopped)["login"], "1000:7:123")
+
+    def test_session_verification_refuses_changed_login_or_even_identical_rewritten_record(self):
+        original = ("u", "1000", "7", "123")
+        other = ("u", "1000", "7", "456")
+        args = types.SimpleNamespace()
+        with self.manager(FakeUserManager(active=())) as m:
+            with prov.host_lock(self.p):
+                prov.session_stop(self.p, "u", login="1000:7:123")
+            for seats in ([other], [original, other]):
+                with mock.patch.object(prov, "switch_seat", side_effect=seats):
+                    self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            with open(self.p.session_stopped) as f:
+                previous = f.read()
+
+            def replace_record(*a, **kw):
+                prov.write_atomic(self.p.session_stopped, previous)
+                return dict.fromkeys(self.ALL, "inactive")
+
+            with mock.patch.object(prov, "switch_seat", return_value=original), \
+                    mock.patch.object(prov, "unit_states", side_effect=replace_record):
+                self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            self.assertEqual(m.verbs(), [])
+            self.assertEqual(prov.read_kv(self.p.session_stopped)["login"], "1000:7:123")
+
     def test_unknown_seat_never_stops_or_signals_audio(self):
         cases = [[FileNotFoundError()], [prov.subprocess.TimeoutExpired("loginctl", 5)],
                  [self.reply("7\n", 1)], [self.reply("")], [self.reply("7\n8\n")],
@@ -3034,6 +3204,7 @@ class Gate(Base):
         import wiring
         from unittest import mock
         sc = load("sc", "speakerguardd-selfcheck")
+        sc.MARKER = os.path.join(self.t, "runtime", "active")
         self.board("j999")
         self.ctl({"board": "j999", "unit": "lsm2", "aid": "AID44"})
         devices = {"speaker_dev": 7, "sense_dev": None}
@@ -3140,6 +3311,7 @@ class Gate(Base):
         import wiring
         from unittest import mock
         sc = load("sc", "speakerguardd-selfcheck")
+        sc.MARKER = os.path.join(self.t, "runtime", "active")
         self.board("j999")
         self.ctl({"board": "j999", "unit": "lsm2"})
         self.assertEqual(self.run_(), 0)
