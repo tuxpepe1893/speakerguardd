@@ -1152,9 +1152,11 @@ impl Cl {
                 self.valid = false;
             }
         }
-        // a tripped guard drops any relaxation at once (TlimAdj -> 0), and
-        // so does a trend that restarted after a gap until it re-qualifies
-        if self.implausible || self.requalify {
+        // Capped operation must track the current base immediately. Smoothing
+        // towards a newly latched SafeTlim retains part of the higher limit,
+        // even with a zero correction. Reset the smoother while inactive too,
+        // so reacquiring the pilot cannot bring that higher limit back.
+        if !self.relax_allowed() {
             self.limit_s = base;
             return base;
         }
@@ -1162,7 +1164,7 @@ impl Cl {
             return base;
         }
         // max/min, not clamp: a NaN error falls back to the plain base.
-        let relax = if self.relax_allowed() { (t_ol - self.t_cl).max(0.0).min(self.cap) } else { 0.0 };
+        let relax = (t_ol - self.t_cl).max(0.0).min(self.cap);
         let raw = if self.valid { base + relax } else { base };
         self.limit_s += self.k_lim * (raw - self.limit_s);
         self.limit_s
