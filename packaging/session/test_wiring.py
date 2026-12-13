@@ -151,7 +151,6 @@ class MuxAndFirstGrant(unittest.TestCase):
 
     def test_the_check_routes_the_mux_on_its_own_file(self):
         import tempfile
-        import types
         from contextlib import ExitStack
         calls = []
         mux = self.MUX
@@ -160,20 +159,22 @@ class MuxAndFirstGrant(unittest.TestCase):
             def __init__(self, idx, switch=False):
                 calls.append(("own",))
 
-            def hold(self, name):
+            def hold(self, name, *, optional):
                 calls.append(("hold", name))
+                return True
 
-            def write(self, v, name="Speaker Protection"):
+            def mux_route(self, name):
+                calls.append(("read", name))
+                return 0, 1
+
+            def set_route(self, name, v):
                 calls.append(("write", name, v))
+
+            def require_released(self):
+                calls.append(("released",))
 
             def close(self):
                 calls.append(("close",))
-
-        def amixer(card, *args):
-            calls.append(("amixer", *args))
-            return types.SimpleNamespace(returncode=0, stdout=(
-                f"numid=7,iface=MIXER,name='{mux}'\n  ; type=ENUMERATED,access=rw------,values=1,items=2\n"
-                "  ; Item #0 'Primary'\n  ; Item #1 'Secondary'\n  : values=0\n"))
 
         def check_sense(ctl, idx, card, devices, *args):
             self.assertEqual(devices, (7, 9))
@@ -183,17 +184,16 @@ class MuxAndFirstGrant(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             patches = {
                 "pcm_state": lambda *args: "closed", "check_registers": lambda w: ([], {}),
-                "Control": Control, "amixer": amixer, "check_sense": check_sense,
+                "Control": Control, "amixer": mock.Mock(side_effect=AssertionError), "check_sense": check_sense,
                 "format_errors": lambda *args: [], "MARKER": os.path.join(tmp, "active"),
             }
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(sgsc, name, value))
             desc = {"speaker_dev": 7, "sense_dev": 9, "speaker_pcm": 2, "sense_pcm": 4}
             self.assertEqual(sgsc.active(1, "AppleJ413", {"sense": True}, {"machine": desc}), [])
-        # held and routed on the owner's file before the grant; the old route
-        # back only once that file (and its lock) is closed
-        self.assertEqual(calls, [("own",), ("amixer", "cget", f"name={mux}"), ("hold", mux), ("write", mux, 1),
-                                 ("sense",), ("close",), ("amixer", "-q", "cset", f"name={mux}", "0")])
+        # The lock spans the first read through the last restore.
+        self.assertEqual(calls, [("own",), ("hold", mux), ("read", mux), ("write", mux, 1),
+                                 ("sense",), ("released",), ("write", mux, 0), ("close",)])
 
 
 class SpeakerDevices(unittest.TestCase):
@@ -536,6 +536,20 @@ class SenseCheck(unittest.TestCase):
         self.assertIn("Left Woofer VSENSE: the map has its V on channel 0, which went quiet in captures [0, 2], the switch's are "
                       "[0, 1] (channel 0 follows Left Woofer I)", errs)
 
+    def test_ambiguous_capture_stops_further_switching(self):
+        stream = mock.Mock(fmt="S24_LE")
+        base = capture(2 * len(self.w["amps"]), [], [])
+        unclear = copy.deepcopy(base)
+        unclear["ch"][0]["distinct"] = sgsc.QUIET + 1
+        stream.capture.side_effect = [base, unclear]
+        with mock.patch.object(sgsc, "Streams", return_value=stream), \
+                mock.patch.object(sgsc, "switch_get", return_value="on"), mock.patch.object(sgsc, "switch_set"):
+            errs, _ = sgsc.check_sense(None, 1, "fake", (1, 2), self.w, {})
+        self.assertEqual(len(errs), 1)
+        self.assertIn("neither live nor quiet", errs[0])
+        self.assertEqual(stream.capture.call_count, 2)
+        stream.stop.assert_called_once_with()
+
     def test_a_dead_or_shared_channel_fails(self):
         truth = dict(self.truth)
         truth[("Right Tweeter", "I")] = truth[("Left Tweeter", "I")]
@@ -679,6 +693,9 @@ class RestoreCommand(unittest.TestCase):
         class Control:
             def __init__(self, idx, switch=False):
                 pass
+
+            def hold(self, name, *, optional):
+                return False  # fixture with no mux
 
             def close(self):
                 state["closed"] = True
@@ -2358,6 +2375,14 @@ class Deferral(unittest.TestCase):
         self.assertEqual(self.bind()["result"], "fail")
         self.assertFalse(os.path.exists(self.deferred))
         self.assertEqual(self.run_sc("pending"), 1)
+
+    def test_failed_preflight_never_starts_the_switch_test(self):
+        self.shadows = [("/home/u/.lv2/sgv2.lv2", "u's ~/.lv2")]
+        for flags in ((), ("--force",)):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.run_sc("run", *flags), 1)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.bind()["result"], "fail")
 
     def test_a_board_without_sense_is_never_deferred(self):
         self.use("j700", static=True)

@@ -4,7 +4,7 @@
 with this Mac's own tuning.
 
     aurora-speaker-upgrade [run] [--ipsw URL] [--no-switch]
-    aurora-speaker-upgrade --check [--json FILE]                (dry run: /run only, nothing stored or switched)
+    aurora-speaker-upgrade --check [--json FILE]                (hardware test, may power amps and stop audio)
     aurora-speaker-upgrade status
     aurora-speaker-upgrade collect --out DIR                   (no switch; for checks)
     aurora-speaker-upgrade interface-apply                     (what speakerguardd-gate interface does; kept for scripts)
@@ -39,6 +39,7 @@ import hashlib
 import json
 import logging
 import os
+from pathlib import Path
 import pwd
 import re
 import shlex
@@ -58,6 +59,7 @@ log = logging.getLogger("aurora-speaker-upgrade")
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+SESSION_GRAPH = "/run/speakerguardd-graph"
 # What the boot unit tells a person who logs in on a terminal (pam_motd reads
 # /run/motd.d) while it leaves the speakers at the kernel's floor: why, and
 # what to do. Gone after a switch, and with every reboot (/run).
@@ -78,8 +80,8 @@ GRANT_WAIT_S = 30
 # the speaker PCM the new interface refuses (EPERM): PipeWire raises a node
 # error for each refused start, and on a loaded host WirePlumber then
 # outlived its 90 s stop timeout, longer than the old 60 s restart bound.
-# Provisioning's stop is bounded (15 s grace, SIGKILL, 10 s, 15 s slack);
-# these limits are above its worst case.
+# A supervised switch refuses to escalate a hung stop. Keep outer
+# deadlines on both helpers even if logind or the user manager stalls.
 SESSION_STOP_LIMIT_S = 15 + 10 + 15 + 30
 # the graph unit (TimeoutStartSec=180) and the units' start wait (30 s)
 SESSION_START_LIMIT_S = 180 + 30 + 30
@@ -107,7 +109,7 @@ class Refused(Exception):
 
 
 class Retry(Exception):
-    """Cannot run now; nothing changed."""
+    """Cannot proceed. A stopped audio session may still need recovery."""
 
 
 class Unreachable(Retry):
@@ -537,7 +539,39 @@ def v2_tuning_args(conf=None):
     return []
 
 
-def selfcheck(a, mode=None):
+def require_dual_check(help_result):
+    if (help_result.returncode or "--switch-interface" not in help_result.stdout
+            or not re.search(r"\bverify\b", help_result.stdout)):
+        raise Refused("cannot confirm support for the hardware switch test and graph verification")
+
+
+def verify_switch_graph(tool_path, scratch, board):
+    """A private, fresh pilot report is required before committing a dual-interface switch.
+
+    This only verifies the session graph. Supervisor ownership and physical
+    qualification are separate checks.
+    """
+    try:
+        with open(PARAMS, "rb") as f:
+            expected = dict(board=board, kernel=os.uname().release,
+                            params_sha256=hashlib.file_digest(f, "sha256").hexdigest())
+        with tempfile.TemporaryDirectory(prefix="switch-", dir=scratch) as work:
+            report = os.path.join(work, "selfcheck.json")
+            r = run_v2([tool_path, "verify", "--params", PARAMS, "--json", report])
+            if r.returncode == 0:
+                with open(report) as f:
+                    scope = checked_graph_scope(json.load(f), expected)
+                if scope != "live-pilot":
+                    raise Refused("no matching live speaker graph pilot for this switch")
+                with open(PARAMS, "rb") as f:
+                    if hashlib.file_digest(f, "sha256").hexdigest() != expected["params_sha256"]:
+                        raise Refused("speaker parameters changed during graph verification")
+            return r
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise Refused("could not verify a fresh speaker graph report") from e
+
+
+def selfcheck(a, mode=None, *, card=None, ident=None, board=None):
     """SGFIX's verify: 0 pass, 1 refused, 2 cannot run, 3 error. Until
     `verify` exists: a passing record for this kernel and blob, else a full
     `run`. On a dual kernel the hardware record of this kernel is made
@@ -549,7 +583,12 @@ def selfcheck(a, mode=None):
     js = os.path.join(a.scratch, "selfcheck.json")
     os.makedirs(a.scratch, mode=0o700, exist_ok=True)
     h = run([p, "--help"])
-    if mode == "dual" and "--switch-interface" in h.stdout + h.stderr:
+    if mode == "dual":
+        require_dual_check(h)
+        if not board or "--json" not in h.stdout:
+            raise Refused("cannot bind a graph verification report to this board")
+        require_switch_idle(card, ident, "before the hardware check")
+        require_lease_interface(card)
         r = run_v2([p, "run", "--switch-interface", "--params", PARAMS, "--", *v2_tuning_args()])
         sys.stderr.write(r.stderr[-3000:])
         if r.returncode != 0:
@@ -561,9 +600,15 @@ def selfcheck(a, mode=None):
         # it (as speakerguardd-selfcheck.service's ExecStartPost does at
         # boot), so verify's graph step sees it. The session stopped before
         # the switch (session_stop) starts on it.
+        require_switch_idle(card, ident, "before graph activation")
+        require_lease_interface(card)
         graph_activate()
-        session_start()
-    if re.search(r"\bverify\b", h.stdout + h.stderr):
+        if session_start() is not True:
+            raise Refused("cannot confirm the seat audio session restarted on the new graph")
+    if mode == "dual":
+        r = verify_switch_graph(p, a.scratch, board)
+        code = r.returncode
+    elif re.search(r"\bverify\b", h.stdout + h.stderr):
         r = run_v2([p, "verify", "--params", PARAMS, "--json", js])
         code = r.returncode
     else:
@@ -629,7 +674,7 @@ def card_identity(card):
         return None
 
 
-def same_speaker_card(mode, card, ident):
+def same_speaker_card(mode, card, ident, when="during the fetch"):
     """Retry unless the kernel still serves `mode` on the same card number
     with the same ALSA id. Called after the restore image fetch, which can
     take minutes at boot, before anything changes provisioning or the
@@ -637,9 +682,8 @@ def same_speaker_card(mode, card, ident):
     now_mode, now_card = interface_mode()
     now_ident = card_identity(now_card) if now_card is not None else None
     if not ident or not now_ident or (now_mode, now_card) != (mode, card) or now_ident != ident:
-        raise Retry(f"the speaker card changed during the fetch (was {mode} on card {card} {ident}, now "
-                    f"{now_mode} on card {now_card} {now_ident}): "
-                    "nothing changed, try again")
+        raise Retry(f"the speaker card changed {when} (was {mode} on card {card} {ident}, now "
+                    f"{now_mode} on card {now_card} {now_ident})")
 
 
 def wait_interface_mode(wait, dt=None, sleep=time.sleep, clock=time.monotonic):
@@ -666,9 +710,11 @@ def interface_get(card):
     """The kernel's current speaker protection interface (IF_V2, IF_UNLOCK)
     on a dual kernel, or None when it cannot be read."""
     r = run(["amixer", "-c", card, "cget", f"name={INTERFACE_CTL}"])
-    items = dict(re.findall(r"Item #(\d+) '([^']*)'", r.stdout))
-    m = re.search(r"(?m)^\s*: values=(\d+)", r.stdout)
-    return items.get(m.group(1)) if r.returncode == 0 and m else None
+    items = re.findall(r"Item #(\d+) '([^']*)'", r.stdout)
+    values = re.findall(r"(?m)^[ \t]*: values=(.*)$", r.stdout)
+    if r.returncode or items != [("0", IF_UNLOCK), ("1", IF_V2)] or len(values) != 1:
+        return None
+    return dict(items).get(values[0])
 
 
 def interface_set(card, value):
@@ -704,8 +750,11 @@ def v2_unit():
     speakerguardd-v2.service beside speakerguardd 0.1; upstream names it
     speakerguardd.service."""
     for u in V2_UNITS:
-        r = systemctl("show", "-p", "ExecStart", "--value", u)
-        if r.returncode == 0 and "speakerguardd-v2" in r.stdout:
+        # The unsuffixed upstream supervisor and the old daemon can both
+        # execute /usr/bin/speakerguardd. Only the former has the v2 gate.
+        r = systemctl("show", "-p", "ExecStart", "-p", "ExecCondition", "--value", u)
+        if r.returncode == 0 and ("speakerguardd-v2" in r.stdout
+                                  or re.search(r"/speakerguardd-gate v2(?:\s|;|$)", r.stdout)):
             return u
     return V2_UNITS[0]
 
@@ -726,7 +775,7 @@ def graph_unit():
 def graph_activate():
     p = tool("speakerguardd-provision")
     if not p:
-        return
+        raise Refused("cannot activate the reviewed graph without speakerguardd-provision")
     r = run_v2([p, "activate", "--graph-unit", graph_unit()])
     sys.stderr.write(r.stderr[-1000:])
     if r.returncode != 0:
@@ -737,21 +786,27 @@ def graph_deactivate():
     """v2's session graph goes too, so the seat user's running session plays
     through the distribution's speaker graph again in this boot."""
     p = tool("speakerguardd-provision")
-    if not p or "deactivate" not in run([p, "--help"]).stdout:
-        return
+    help_result = run([p, "--help"]) if p else None
+    if not help_result or help_result.returncode or not re.search(r"(?<![\w-])deactivate(?![\w-])", help_result.stdout):
+        raise Refused("cannot confirm graph deactivation support, review audio recovery")
     r = run_v2([p, "deactivate", "--graph-unit", graph_unit()])
     sys.stderr.write(r.stderr[-1000:])
+    if r.returncode:
+        raise Refused("cannot confirm graph deactivation, review audio recovery")
 
 
 def _session(verb, limit):
     p = tool("speakerguardd-provision")
-    if not p or verb not in run([p, "--help"]).stdout:
-        return None
-    argv = [p, verb] + (["--graph-unit", graph_unit()] if verb == "session-start" else [])
+    if not p:
+        return False
     try:
+        help_result = run([p, "--help"], timeout=limit)
+        if help_result.returncode or not re.search(r"(?<![\w-])" + re.escape(verb) + r"(?![\w-])", help_result.stdout):
+            return False
+        argv = [p, verb] + (["--graph-unit", graph_unit()] if verb == "session-start" else [])
         r = run_v2(argv, timeout=limit)
-    except subprocess.TimeoutExpired:
-        say(f"speakerguardd-provision {verb} did not finish within {limit} s")
+    except (OSError, subprocess.SubprocessError) as e:
+        say(f"speakerguardd-provision {verb} failed: {e}")
         return False
     sys.stderr.write(r.stderr[-2000:])
     return r.returncode == 0
@@ -759,37 +814,113 @@ def _session(verb, limit):
 
 def session_stop():
     """The seat user's PipeWire, WirePlumber and pipewire-pulse stop before
-    the speaker interface switches. A unit that will not stop even after
-    SIGKILL refuses the switch."""
-    if _session("session-stop", SESSION_STOP_LIMIT_S) is False:
+    the speaker interface switches. An incomplete stop refuses the switch."""
+    if _session("session-stop", SESSION_STOP_LIMIT_S) is not True:
         raise Refused(f"the seat user's audio session did not stop: {NO_SWITCH}")
 
 
 def session_start():
-    """The session session_stop stopped starts again (on whatever graph is
-    in place now). Never fails: a session that does not come back only
-    means no sound until the user logs in again."""
-    _session("session-start", SESSION_START_LIMIT_S)
+    """Return success only for a confirmed session restart. Rollback is best effort."""
+    return _session("session-start", SESSION_START_LIMIT_S)
+
+
+def require_no_recovery():
+    """A new invocation must not adopt a previous stop, even for the same login."""
+    try:
+        fd = os.open(SESSION_GRAPH, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise Retry(f"cannot inspect audio recovery directory: {e}") from e
+    try:
+        os.stat("session.stopped", dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise Retry(f"cannot inspect audio recovery record: {e}") from e
+    finally:
+        os.close(fd)
+    raise Retry("audio session recovery pending for the original login, review before another switch")
+
+
+def require_stopped(unit):
+    state = systemctl("show", "--property=ActiveState", "--value", unit)
+    if state.returncode or state.stdout.strip() not in ("inactive", "failed"):
+        raise Retry(f"cannot confirm {unit} is stopped")
 
 
 def older_stop():
     """Stops any older speaker daemon that still runs; nothing starts one
     again."""
     for u in older_units():
+        # On a system with both names, never stop a second supervisor or
+        # an unidentified running process as though it were v0.1.
+        if u == "speakerguardd.service":
+            r = systemctl("show", "-p", "ExecCondition", "--value", u)
+            if r.returncode or r.stdout.strip():
+                require_stopped(u)
+                continue
         systemctl("stop", u)
+        # A missing unit can fail "stop" even though it has no owner.
+        # Confirm the resulting state instead of assuming the stop worked.
+        require_stopped(u)
 
 
-def wait_v2_granted(since, wait=GRANT_WAIT_S):
+def _supervisor_invocation(unit):
+    r = systemctl("show", "--property=ActiveState,MainPID,InvocationID", unit)
+    if r.returncode:
+        return None
+    state = dict(line.split("=", 1) for line in r.stdout.splitlines())
+    pid, invocation = state.get("MainPID", ""), state.get("InvocationID", "")
+    if (state.get("ActiveState") != "active" or not re.fullmatch(r"[1-9][0-9]*", pid)
+            or not re.fullmatch(r"[0-9a-f]{32}", invocation) or invocation == "0" * 32):
+        return None
+    return {"_SYSTEMD_UNIT": unit, "_SYSTEMD_INVOCATION_ID": invocation, "_PID": pid}
+
+
+def _supervisor_ready(identity):
+    # A kernel grant may belong to the preceding self-check. Match the
+    # supervisor's own trusted journal fields, including across rapid restarts.
+    r = run(["journalctl", "-q", "-b", "--no-pager", "-n", "64", "-o", "json",
+             "--output-fields=MESSAGE,_SYSTEMD_UNIT,_SYSTEMD_INVOCATION_ID,_PID",
+             *(f"{k}={v}" for k, v in identity.items())], timeout=5)
+    if r.returncode:
+        return False
+    for line in reversed(r.stdout.splitlines()):
+        entry = json.loads(line)
+        if not isinstance(entry, dict) or any(entry.get(k) != v for k, v in identity.items()):
+            return False
+        message = entry.get("MESSAGE")
+        if not isinstance(message, str):
+            return False
+        # sgv2-supervisor/src/main.rs can report sense and wake details
+        # just after a grant. A later release, fault or unknown line vetoes it.
+        if message in (
+            "sense binding offered: the engine's sense input is the one the self-check proved",
+            "engine sense binding: bound to the LSID companion (its release gates still apply)",
+            "engine sense binding: not bound: the unit has no LSID companion",
+        ) or re.fullmatch(r"wake: the first [0-9]+ frames \([0-9]+\.[0-9] ms\) held until the amps played; "
+                          r"[0-9]+ frames over capacity since start", message):
+            continue
+        return message in (
+            "protection granted",
+            "protection ready: every check holds, granted while a stream plays",
+            "protection ready: every check holds; the protect stage idles until a stream starts",
+        )
+    return False
+
+
+def wait_v2_granted(unit, wait=GRANT_WAIT_S):
     end = time.monotonic() + wait
-    while time.monotonic() < end:
-        if systemctl("is-active", "-q", v2_unit()).returncode == 0:
-            k = run(["journalctl", "-k", "--since", since, "--no-pager", "-o", "cat"])
-            u = run(["journalctl", "-u", v2_unit(), "--since", since, "--no-pager", "-o", "cat"])
-            # with nothing playing the supervisor only reports that it
-            # would grant ("protection ready"): it grants while a stream plays
-            if re.search(r"protection granted|protection ready|granted", k.stdout + u.stdout, re.I):
-                return True
-        time.sleep(0.5)
+    try:
+        while time.monotonic() < end:
+            identity = _supervisor_invocation(unit)
+            if identity and _supervisor_ready(identity):
+                return _supervisor_invocation(unit) == identity
+            time.sleep(0.5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Missing or unreadable evidence must take the normal rollback path.
+        return False
     return False
 
 
@@ -808,9 +939,24 @@ def locked():
         os.close(fd)
 
 
+def checked_graph_scope(report, expected):
+    """Validate a verification report from this private run, including its scope."""
+    if (not isinstance(report, dict) or report.get("result") != "pass"
+            or any(not expected.get(k) or report.get(k) != expected[k]
+                   for k in ("kernel", "board", "params_sha256"))
+            or report.get("graph_scope") not in ("configuration-only", "live-pilot")):
+        return None
+    steps = report.get("steps")
+    if (not isinstance(steps, list) or len(steps) != 4
+            or any(not isinstance(step, dict) or step.get("name") != name or step.get("result") != "pass"
+                   for step, name in zip(steps, ("kernel", "hardware", "voicing", "graph")))):
+        return None
+    return report["graph_scope"]
+
+
 def cmd_check(a):
-    """A dry run: collect, compile and self-check this Mac's tuning in the
-    /run scratch only. Nothing is stored and no configuration is written.
+    """Hardware test with temporary tuning records under /run. This can
+    stop audio services and stream digital silence through the amps.
     On a dual kernel, where no hardware record of this kernel exists before
     a switch, the silent switch test runs into the private root, with the
     interface lent to it for a few seconds (check_hardware). When speakerguardd v2 already owns the speakers
@@ -841,6 +987,9 @@ def cmd_check(a):
         step("identity", "pass", f"{identity.board}, AID{identity.acoustic}")
         mode, card = interface_mode()
         out["kernel_interface"] = mode
+        ident = card_identity(card) if mode == "dual" else None
+        if identity.board == "j715" and (mode != "dual" or ident != "AppleJ715"):
+            raise Retry("unexpected J715 speaker card or interface")
         try:
             b, prov = acquire(identity, a)
         except Refused as e:
@@ -872,27 +1021,34 @@ def cmd_check(a):
         conf = os.path.join(root, V2_CONF.lstrip("/"))
         js = os.path.join(work, "selfcheck.json")
         h = run([sc_tool, "--help"])
-        if mode == "dual" and interface_get(card) == IF_V2 \
-                and systemctl("is-active", "-q", v2_unit()).returncode == 0:
-            # speakerguardd v2 already owns the speakers in this boot: the
-            # switch test would need them, and a dry run does not take them.
-            step("hardware switch test", "cannot-run", "speakerguardd v2 owns the speakers in this boot")
-            return finish("cannot-run", EXIT_RETRY, "speakerguardd v2 owns the speakers in this boot; "
-                          "a dry run does not take them (aurora-speaker-upgrade status shows the live setup)")
-        if mode == "dual" and "--switch-interface" in h.stdout + h.stderr:
+        if mode == "dual":
+            # Acquisition can take minutes. A re-enumerated card must not
+            # inherit an earlier card's switch test or interface restore.
+            same_speaker_card(mode, card, ident)
+            require_stopped(v2_unit())
+            try:
+                require_dual_check(h)
+                if not all(flag in h.stdout for flag in ("--conf", "--graph-dir", "--json", "--deferred")):
+                    raise Refused("self-check cannot isolate pending state and verify a private graph")
+            except Refused as e:
+                step("hardware switch test", "cannot-run", str(e))
+                return finish("cannot-run", EXIT_RETRY, str(e))
             # No hardware record of this kernel exists before a switch: make
             # one in the private root, the way 'run' does. The silent switch
             # test needs the speakers for a few seconds (the interface is lent
             # to it); nothing is stored outside /run.
-            res, detail = check_hardware(sc_tool, card, params, state, conf)
+            res, detail = check_hardware(sc_tool, card, params, state, conf, ident)
             step("hardware switch test", res, detail)
             if res != "pass":
                 code = EXIT_RETRY if res == "cannot-run" else EXIT_REFUSED
                 return finish(res, code, detail.splitlines()[0] if detail else "the silent switch test did not pass")
         graph = os.path.join(work, "graph")
         if "--conf" in h.stdout + h.stderr:
-            run([sc_tool, "generate", "--state", state, "--pipewire-dir", os.path.join(graph, "pipewire"),
-                 "--wireplumber-dir", os.path.join(graph, "wireplumber")])
+            generated = run([sc_tool, "generate", "--state", state, "--pipewire-dir", os.path.join(graph, "pipewire"),
+                             "--wireplumber-dir", os.path.join(graph, "wireplumber")])
+            if generated.returncode:
+                step("graph generation", "cannot-run", generated.stderr.strip()[-800:])
+                return finish("cannot-run", EXIT_RETRY, "could not generate the private graph")
         if re.search(r"\bverify\b", h.stdout + h.stderr):
             extra = ["--conf", conf, "--graph-dir", graph] if "--conf" in h.stdout + h.stderr else []
             r = run([sc_tool, "verify", "--params", params, "--state", state, "--json", js, *extra])
@@ -901,6 +1057,16 @@ def cmd_check(a):
                 with open(js) as f:
                     out["selfcheck"] = json.load(f)
             res = {0: "pass", 1: "refused", 2: "cannot-run", 3: "error"}[code]
+            if code == 0 and (mode == "dual" or extra):
+                # The private graph never entered the seat. A live pilot
+                # would describe a different graph, even on the same Mac.
+                scope = checked_graph_scope(out.get("selfcheck"), out)
+                if scope != "configuration-only":
+                    step("selfcheck verify", "cannot-run", "missing or mismatched verification report")
+                    return finish("cannot-run", EXIT_RETRY, "cannot confirm a configuration-only result for the private graph")
+                out["graph_scope"] = scope
+                step("selfcheck verify", "pass", "configuration only, no live pilot")
+                return finish("pass", EXIT_OK, "graph configuration only, live playback remains unverified")
             step("selfcheck verify", res, r.stderr.strip()[-800:])
             return finish(res, code, "" if code == 0 else "the speaker self-check did not pass")
         # Until SGFIX's verify lands: a passing hardware record of this
@@ -913,6 +1079,9 @@ def cmd_check(a):
         step("selfcheck", "cannot-run", "no record for this blob; the silent switch test needs "
              "speakerguardd-selfcheck verify (SGFIX) or the speakers")
         return finish("cannot-run", EXIT_RETRY, "compiled; the hardware self-check could not run in a dry run")
+    except Retry as e:
+        step("hardware switch test", "cannot-run", str(e))
+        return finish("cannot-run", EXIT_RETRY, str(e))
     except collect.CollectError as e:
         step("acquire", "refused", str(e))
         return finish("refused", EXIT_REFUSED, str(e))
@@ -920,7 +1089,56 @@ def cmd_check(a):
         return finish("error", EXIT_ERROR, f"{type(e).__name__}: {e}")
 
 
-def check_hardware(sc_tool, card, params, state, conf):
+def require_j715_idle(card, proc="/proc/asound",
+                      override="/sys/module/snd_soc_macaudio/parameters/please_blow_up_my_speakers"):
+    """Observe the dedicated J715 card. No PCM is opened and no grant is requested."""
+    directory = Path(proc) / f"card{card}"
+    expected = {("Secondary", "p"), ("Speaker Sense", "c")}
+    try:
+        if Path(override).read_text().strip() != "0":
+            raise Retry("speaker safety override is not off")
+        for entry in directory.iterdir():
+            if not entry.name.startswith("pcm"):
+                continue
+            match = re.fullmatch(r"pcm\d+([pc])", entry.name)
+            ids = re.findall(r"(?m)^id:[ \t]*(.*)$", (entry / "info").read_text())
+            if not match or len(ids) != 1:
+                raise Retry("invalid J715 speaker PCM identity")
+            key = (re.sub(r"\s*\(\*\)$", "", ids[0].strip()), match[1])
+            if key not in expected:
+                raise Retry("unexpected or duplicate J715 speaker PCM")
+            expected.remove(key)
+            subs = [p for p in entry.iterdir() if p.name.startswith("sub")]
+            if (len(subs) != 1 or subs[0].name != "sub0"
+                    or (subs[0] / "status").read_text().strip() != "closed"):
+                raise Retry("J715 speaker PCM busy or incomplete")
+        if expected:
+            raise Retry("missing J715 playback or sense PCM")
+        for name in (IF_V2, IF_UNLOCK):
+            reading = run(["amixer", "-c", card, "cget", f"name={name}"], timeout=4)
+            if reading.returncode or re.findall(r"(?m)^[ \t]*: values=(.*)$", reading.stdout) != ["0"]:
+                raise Retry(f"cannot confirm {name} is zero")
+    except (OSError, UnicodeError, subprocess.SubprocessError) as e:
+        raise Retry(f"cannot confirm idle J715 speaker state: {e}") from e
+
+
+def require_switch_idle(card, ident, when):
+    # A legacy service can come back after older_stop(). Check both supervisor
+    # names too, independent of which package the system currently selects.
+    for unit in ("speakersafetyd.service", *V2_UNITS):
+        require_stopped(unit)
+    same_speaker_card("dual", card, ident, when)
+    if ident == "AppleJ715":
+        require_j715_idle(card)
+        same_speaker_card("dual", card, ident, when)
+
+
+def require_lease_interface(card):
+    if interface_get(card) != IF_V2:
+        raise Retry("cannot confirm the speaker protection interface remains on the v2 lease")
+
+
+def check_hardware(sc_tool, card, params, state, conf, ident):
     """--check on a dual kernel: the silent switch test into the private
     state, with the speakers lent to it. An older speaker daemon that still
     runs is stopped and stays stopped. The interface goes back to v2's lease
@@ -929,25 +1147,44 @@ def check_hardware(sc_tool, card, params, state, conf):
     never writes "Speaker Volume Unlock"). ('pass'|'refused'|'cannot-run',
     detail)."""
     before = interface_get(card)
+    if before not in (IF_UNLOCK, IF_V2):
+        return "cannot-run", "cannot read the speaker protection interface"
     older_stop()
-    stopped = False
+    # A restart can cause WirePlumber to probe the hardware. Leave the
+    # original login's recovery record in place on every ambiguous exit.
+    pending = "audio session recovery pending, review before restarting"
     try:
         session_stop()
-        stopped = True
+        require_switch_idle(card, ident, "before the switch test")
+        if interface_get(card) != before:
+            raise Retry("the speaker interface changed before the switch test")
+        # A forced run still updates an existing deferred record. Keep that
+        # record in scratch, leaving the production login request untouched.
+        # The shared active marker must still inhibit the live session.
         r = run([sc_tool, "run", "--switch-interface", "--force", "--params", params, "--state", state,
-                 "--", *v2_tuning_args(conf)])
-    finally:
-        if before == IF_V2:
-            with contextlib.suppress(Refused):
-                interface_set(card, IF_V2)
-        if stopped:
-            session_start()
-    if r.returncode == 0:
-        return "pass", "silent switch test passed on this kernel (private record)"
-    tail = r.stderr.strip()[-800:]
-    if re.search(r"stayed in use|owned by another process|no ALSA card", tail):
-        return "cannot-run", tail
-    return "refused", tail
+                 "--deferred", os.path.join(state, "selfcheck.deferred"), "--", *v2_tuning_args(conf)])
+        if r.returncode != 0:
+            tail = r.stderr.strip()[-800:]
+            busy = re.search(r"stayed in use|owned by another process|no ALSA card", tail)
+            return ("cannot-run" if busy else "refused"), f"{pending}\n{tail}"
+        require_switch_idle(card, ident, "after the switch test")
+        after = interface_get(card)
+        if after not in (IF_V2, IF_UNLOCK):
+            raise Retry("the speaker protection interface is unknown after the switch test")
+        if before == IF_V2 and after == IF_UNLOCK:
+            interface_set(card, IF_V2)
+            require_switch_idle(card, ident, "after restoring the lease selector")
+            require_lease_interface(card)
+        if session_start() is not True:
+            return "cannot-run", f"cannot confirm audio session restart, {pending}"
+    except (Retry, Refused) as e:
+        raise type(e)(f"{e}, {pending}") from e
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Retry(f"{e}, {pending}") from e
+    detail = "silent switch test passed on this kernel (private record)"
+    if before == IF_UNLOCK and after == IF_V2:
+        detail += ", kernel selector return pending"
+    return "pass", detail
 
 
 def cmd_collect(a):
@@ -993,12 +1230,14 @@ def _cmd_run(a):
         floor_notice(a, mode,
                      f"no protected playback row is on record for this Mac's speakers (AID{identity.acoustic}) yet, "
                      "so speaker protection is not switched on automatically.",
-                     "To switch it on by hand: sudo aurora-speaker-upgrade --check (a dry run), "
-                     "then sudo aurora-speaker-upgrade.")
+                     "Keep playback disabled pending coordinated qualification. "
+                     "sudo aurora-speaker-upgrade --check powers the speaker path and requires owner approval.")
         return EXIT_OK
     ident = card_identity(card)
     if not ident:
         raise Retry(f"cannot read the speaker card's ALSA id (card {card}): nothing changed, try again")
+    if identity.board == "j715" and not a.no_switch and (mode != "dual" or ident != "AppleJ715"):
+        raise Retry("unexpected J715 speaker card or interface")
     try:
         b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
     except Unreachable:
@@ -1013,6 +1252,9 @@ def _cmd_run(a):
                          "It is tried again at the next login and the next boot, or now: sudo aurora-speaker-upgrade.")
         raise
     same_speaker_card(mode, card, ident)
+    if mode == "dual" and not a.no_switch:
+        # Preserve an existing supervisor before changing the store or session.
+        require_stopped(v2_unit())
     store.ensure()
     if not have or digest(have) != digest(b):
         store.put_bundle(b)
@@ -1028,8 +1270,8 @@ def _cmd_run(a):
         raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
                       "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
     for attempt in range(2):
+        stopped = False
         write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
-        since = time.strftime("%Y-%m-%d %H:%M:%S")
         try:
             if mode == "dual":
                 older_stop()
@@ -1040,16 +1282,23 @@ def _cmd_run(a):
                 # graph once the self-check made it (selfcheck), or on the
                 # distribution's when the switch does not go through (back_to_floor).
                 session_stop()
+                stopped = True
                 # The self-check takes a v2 lease itself: v2 must own the
                 # interface while it runs; the kernel falls back to its volume
                 # lock (from the floor) 30 s after the last owner closes, and
                 # speakerguardd's ExecStartPre switches it again when the
                 # supervisor starts.
+                require_switch_idle(card, ident, "before interface selection")
+                if interface_get(card) not in (IF_V2, IF_UNLOCK):
+                    raise Retry("cannot read the speaker protection interface before switching")
                 interface_set(card, IF_V2)
-            selfcheck(a, mode)
+            selfcheck(a, mode, card=card, ident=ident, board=identity.board)
+            if mode == "dual":
+                require_switch_idle(card, ident, "after graph verification")
+                require_lease_interface(card)
             break
         except NoSeatUser:
-            back_to_floor(store, state, mode, card)
+            back_to_floor(store, state, mode, card, ident, stopped=stopped)
             if getattr(a, "at_boot", False):
                 mark_seat_pending(getattr(a, "seat_pending", None))
                 # Reconcile after publishing seat-pending: a first login that
@@ -1060,20 +1309,28 @@ def _cmd_run(a):
                     say("seat0 user logged in while deferring; retrying now")
                     continue
             raise
-        except (Refused, Retry):
-            back_to_floor(store, state, mode, card)
+        except (Refused, Retry) as e:
+            back_to_floor(store, state, mode, card, ident, stopped=stopped, restart=not isinstance(e, Retry))
             clear_seat_pending(getattr(a, "seat_pending", None))
             raise
     write_file(store.interface, "v2\n", 0o600)
     state["switched"] = True
     store.save(state)
     systemctl("daemon-reload")
-    systemctl("reset-failed", v2_unit())
-    r = systemctl("restart", v2_unit())
-    if r.returncode != 0 or not wait_v2_granted(since):
-        back_to_floor(store, state, mode, card)
+    unit = v2_unit()
+    systemctl("reset-failed", unit)
+    r = systemctl("restart", unit)
+    try:
+        if r.returncode != 0 or not wait_v2_granted(unit):
+            raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+        same_speaker_card(mode, card, ident, "during supervisor startup")
+        if mode == "dual":
+            require_lease_interface(card)
+    except (Refused, Retry) as e:
+        back_to_floor(store, state, mode, card, ident, stopped=stopped, supervisor=unit,
+                      restart=not isinstance(e, Retry))
         clear_seat_pending(getattr(a, "seat_pending", None))
-        raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+        raise
     clear_seat_pending(getattr(a, "seat_pending", None))
     clear_notice(getattr(a, "notice", None))
     say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
@@ -1159,14 +1416,26 @@ def cmd_run(a):
 
 
 def v2_owns_speakers(mode, card):
-    """In this boot: the v2 supervisor runs and, on a dual kernel, the
-    kernel's interface is v2's (the speakers are not left at the floor)."""
-    if systemctl("is-active", "-q", v2_unit()).returncode != 0:
+    """A running unit alone does not establish protection. Do not attempt
+    another switch when the owner's readiness cannot be confirmed."""
+    if mode not in ("dual", "v2-only"):
         return False
-    return mode != "dual" or interface_get(card) == IF_V2
+    unit = v2_unit()
+    if systemctl("is-active", "-q", unit).returncode != 0:
+        require_stopped(unit)
+        return False
+    if mode == "dual":
+        require_lease_interface(card)
+    try:
+        identity = _supervisor_invocation(unit)
+        if identity and _supervisor_ready(identity) and _supervisor_invocation(unit) == identity:
+            return True
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        raise Retry(f"cannot confirm the active supervisor's readiness: {e}") from e
+    raise Retry("no current readiness evidence for the active supervisor, leaving it in place")
 
 
-def back_to_floor(store, state, mode, card):
+def back_to_floor(store, state, mode, card, ident, *, stopped, supervisor=None, restart=True):
     """A switch that did not go through: the setting and provisioning's
     pointer to the bundle go, and on a dual kernel v2 lets the speakers go.
     No speaker daemon takes over and the interface is not written: the
@@ -1183,15 +1452,23 @@ def back_to_floor(store, state, mode, card):
     state["switched"] = False
     store.save(state)
     if mode == "dual":
-        # The session first (it would keep starting the speaker PCM once v2
-        # releases it), then v2; the session starts again on the
-        # distribution's graph. After a session_stop on the way up this
-        # stops nothing and starts what ran before.
-        with contextlib.suppress(Refused):
-            session_stop()
-        systemctl("stop", v2_unit())
+        # A failed initial stop may have left a partial session record. Never
+        # consume it or stop a competing supervisor during error recovery.
+        if not stopped:
+            return
+        session_stop()
+        if supervisor is not None and systemctl("stop", supervisor).returncode:
+            raise Refused("supervisor stop failed, review audio recovery")
+        require_switch_idle(card, ident, "before graph deactivation")
         graph_deactivate()
-        session_start()
+        if not restart:
+            say("audio session recovery pending for the original login")
+            return
+        require_switch_idle(card, ident, "before session recovery")
+        if interface_get(card) not in (IF_V2, IF_UNLOCK):
+            raise Retry("speaker selector unknown, review audio recovery")
+        if session_start() is not True:
+            raise Refused("audio session recovery incomplete")
     else:
         # A fleet kernel (v2 interface only): speakerguardd v2 as it ran
         # before (with the installer's bundle, where that qualifies), or
@@ -1257,7 +1534,8 @@ def main(argv=None):
     # Gone (no older protection to go back to); refused with the reason.
     ap.add_argument("--revert", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--check", action="store_true",
-                    help="dry run: collect, compile and self-check in /run only; nothing stored or switched")
+                    help="hardware test with temporary records. Can stop audio services, temporarily switch "
+                         "the protection interface, power the amps and stream digital silence")
     ap.add_argument("--json", help="--check: write the result here")
     ap.add_argument("--purge", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--ipsw", help="read the pinned restore image from this address (a mirror); "
@@ -1301,6 +1579,8 @@ def main(argv=None):
             # only repeats the gate's switch; neither waits for a run.
             return cmds[a.cmd](a)
         with locked():
+            if a.cmd in ("run", "check"):
+                require_no_recovery()
             try:
                 return cmds[a.cmd](a)
             finally:

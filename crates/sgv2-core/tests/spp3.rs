@@ -699,6 +699,84 @@ fn safe_tlim_latches_after_ten_continuous_minutes() {
 }
 
 #[test]
+fn capped_closed_loop_keeps_safe_tlim_through_sense_loss_and_return() {
+    let mut p = cl_params(4.0, 25.0);
+    p.thermal_safe_tlim_time_min = 0.01;
+    let pilot = pilot_sense(4.0, 8192);
+    for prime in [true, false] {
+        let mut u = spp3::Unit::for_machine(p, Some("j715"));
+        assert!(!u.closed_loop_may_relax());
+        if prime {
+            run_cl(&mut u, 0.3, &pilot, 0, 8192);
+            assert!(u.cl_fresh(0));
+        }
+        // Drive without feedback until SafeTlim latches. Its lower base
+        // must take effect on the very next update, even if the smoother
+        // previously held the ordinary limit.
+        hold_until_latched(&mut u, 1.0, 4000).expect("latched under sustained drive");
+        assert!(!u.cl_fresh(0));
+        assert_eq!(u.effective_limit(0), 120.0);
+        hold_until_latched(&mut u, 1.0, 1);
+        assert_eq!(u.effective_limit(0), 100.0, "primed={prime}");
+
+        // Neither the first accepted window nor reacquisition following a
+        // dropout may restore any part of the higher limit.
+        let t = run_cl(&mut u, 1.0, &pilot, 0, 8192);
+        assert!(u.cl_fresh(0));
+        assert_eq!(u.effective_limit(0), 100.0, "after recovery, primed={prime}");
+        assert_eq!(t.channels[0].tlim_adj_c, -20.0);
+    }
+}
+
+#[test]
+fn six_capped_channels_stay_at_the_latched_limit_across_each_pilot_dropout_and_host_reset() {
+    // Extend the synthetic plant to the 6-output, 12-sense topology.
+    // No calibration or temperature setting here comes from a real Mac.
+    let mut p = cl_params(4.0, 25.0);
+    p.channels = 6;
+    p.thermal_safe_tlim_time_min = 0.01;
+    for i in 4..6 {
+        p.ch[i] = ChannelParams { source: i as u32, sense_i: 2 * i as u32, sense_v: 2 * i as u32 + 1, ..p.ch[i - 4] };
+    }
+    let mut u = spp3::Unit::for_machine(p, Some("j715"));
+    let pilot = pilot_sense(4.0, 8192);
+    let input = [1.0; U];
+    let quiet = [0.0; U];
+    let mut buffers = [[0.0; U]; 6];
+    let mut window = |u: &mut spp3::Unit, lost: Option<usize>| {
+        for start in (0..8192).step_by(U) {
+            let sense: [&[f32]; 12] =
+                std::array::from_fn(|k| if lost == Some(k) { &quiet[..] } else { &pilot[k % 2][start..start + U] });
+            let latched: [bool; 6] = std::array::from_fn(|i| u.safe_tlim_latched(i));
+            let mut output = buffers.each_mut().map(|x| &mut x[..]);
+            u.process(Io { frames: U, input: &[&input[..]; 6], sense: &sense, output: &mut output });
+            for (i, was_latched) in latched.iter().enumerate() {
+                let expected = if *was_latched { p.thermal_safe_tlim } else { p.ch[i].temperature_limit };
+                assert_eq!(u.effective_limit(i), expected as f64, "channel {i}, missing {lost:?}");
+            }
+        }
+    };
+    for _ in 0..125 {
+        window(&mut u, None);
+        if (0..6).all(|i| u.safe_tlim_latched(i)) {
+            break;
+        }
+    }
+    assert!((0..6).all(|i| u.safe_tlim_latched(i) && u.cl_fresh(i)));
+    for k in 0..12 {
+        window(&mut u, Some(k));
+        for i in 0..6 {
+            assert_eq!(u.cl_fresh(i), i != k / 2);
+        }
+        u.host_reset();
+        assert!((0..6).all(|i| u.safe_tlim_latched(i) && !u.cl_fresh(i)));
+        assert!((0..6).all(|i| u.effective_limit(i) == p.thermal_safe_tlim as f64));
+        window(&mut u, None);
+        assert!((0..6).all(|i| u.safe_tlim_latched(i) && u.cl_fresh(i)));
+    }
+}
+
+#[test]
 fn safe_tlim_reloads_on_equality_or_cooling() {
     // TimeMin 0.1 (1125 updates): 1000 hot updates, cool, then hot again;
     // the count restarts from the full value

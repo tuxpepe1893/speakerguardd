@@ -155,7 +155,7 @@ class LinuxFillProvider(unittest.TestCase):
                                       read_bundle=lambda: {up.audio_tuning.MANIFEST: json.dumps(manifest)})
         acquired = []
         with mock.patch.object(up, "Store", return_value=store), \
-             mock.patch.object(up.collect, "Identity", return_value=types.SimpleNamespace(unit="U1", matches_dt=lambda: True)), \
+             mock.patch.object(up.collect, "Identity", return_value=types.SimpleNamespace(unit="U1", board="j713", matches_dt=lambda: True)), \
              mock.patch.object(up, "interface_mode", return_value=("v2-only", "0")), \
              mock.patch.object(up, "card_identity", return_value="AppleJ713"), \
              mock.patch.object(up, "v2_owns_speakers", return_value=True), \
