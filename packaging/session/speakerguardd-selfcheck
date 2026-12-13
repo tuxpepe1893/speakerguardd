@@ -1551,31 +1551,44 @@ def _runuser_prefix(uid, name):
     return [runuser, "-u", name, "--"]
 
 
+def seat_command(uid, cmd):
+    """Read and target the same seat server, even after runuser sets PAM's environment."""
+    import pwd as _pwd
+    pre = _runuser_prefix(uid, _pwd.getpwuid(uid).pw_name)
+    return pre + ["env", "-u", "PIPEWIRE_NODE", "-u", "PIPEWIRE_PROPS", "-u", "PIPEWIRE_REMOTE",
+                  "-u", "PIPEWIRE_RUNTIME_DIR", f"XDG_RUNTIME_DIR=/run/user/{uid}"] + cmd
+
+
 def as_user(uid, cmd, timeout=20, **kw):
     """`cmd` as the seat user, against that user's PipeWire."""
-    import pwd as _pwd
-    name = _pwd.getpwuid(uid).pw_name
-    env = ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
-    pre = _runuser_prefix(uid, name)
-    return subprocess.run(pre + env + cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(seat_command(uid, cmd), capture_output=True, text=True, timeout=timeout, **kw)
 
 
 def pw_errors(uid, nodes):
-    """xrun counts (pw-top's ERR column) of the named nodes, or None when
-    pw-top cannot read the graph."""
+    """Map each observed name to its PipeWire ID and xrun count."""
     r = as_user(uid, ["pw-top", "-b", "-n", "2"], timeout=15)
     if r.returncode:
-        return None
-    errs = {}
+        raise Cannot("pw-top could not read the speaker graph")
+    # Each batch refresh has its own header. A node in the first refresh
+    # may already be gone by the second; never merge the two snapshots.
+    refreshes = 0
+    rows = []
     for line in r.stdout.splitlines():
         f = line.split()
-        # S ID QUANT RATE WAIT BUSY W/Q B/Q ERR [FORMAT] NAME (a follower's
-        # name is prefixed with ' + ')
-        if len(f) >= 10 and f[-1] in nodes:
-            try:
-                errs[f[-1]] = int(f[8])
-            except ValueError:
-                pass
+        if f[:9] == ["S", "ID", "QUANT", "RATE", "WAIT", "BUSY", "W/Q", "B/Q", "ERR"]:
+            refreshes += 1
+            rows = []
+        elif refreshes and f and f[-1] in nodes:
+            rows.append(f)
+    if refreshes != 2:
+        raise Cannot("pw-top did not return both speaker graph snapshots")
+    errs = {}
+    for f in rows:
+        name = f[-1]
+        if (len(f) < 10 or f[0] == "E" or not f[1].isdecimal() or not f[8].isdecimal()
+                or name in errs or any(node_id == int(f[1]) for node_id, _ in errs.values())):
+            raise wiring.Refused(f"invalid or ambiguous pw-top counter for {name}")
+        errs[name] = (int(f[1]), int(f[8]))
     return errs
 
 
@@ -1622,6 +1635,7 @@ def generated_graph(m, graph="/run/speakerguardd-graph"):
 
 def verify_graph(args):
     """Step 3: the quantum the gate measured, and no xrun at stream start."""
+    args.live_pilot_verified = False
     conf = read_conf(getattr(args, "conf", None))
     m = conf.get("SGV2_MACHINE")
     if not m:
@@ -1633,20 +1647,54 @@ def verify_graph(args):
         raise wiring.Refused(f"the speaker graph does not lock the {QUANTUM}-frame quantum the parity gate measured (config: {q})")
     import gen
     n = gen.names(m)
-    nodes = {n["speaker"], n["sense"]}
+    # The generated file is under test. It cannot tell us whether it is
+    # missing its own sense stage. The machine describes the plugin inputs,
+    # whereas the physical record may include unused sense wires (ATSP).
+    try:
+        with open(os.path.join(args.state, "selfcheck.json")) as f:
+            report = json.load(f)
+        machine = report["machine"]
+        rec = report["record"]
+        amps, sense = machine["amps"], machine["sense"]
+        bound = read_bind(os.path.join(args.state, "selfcheck.bind"))
+        if (not record_matches(report, bound) or machine["key"] != m or rec["key"] != m
+                or bound.get("key") != m or type(amps) is not int or type(sense) is not int
+                or str(amps) != bound.get("amps") or (sense and str(sense) != bound.get("sense"))
+                or (amps, sense) not in wiring.PLUGINS or wiring.PLUGINS[amps, sense] != machine["plugin"]):
+            raise wiring.Refused("speaker graph machine disagrees with the bound self-check")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise wiring.Refused(f"invalid speaker graph machine description: {e}") from e
+    if bool(sense) != (n["sense"] in expected):
+        raise wiring.Refused("speaker sense stage disagrees with the bound self-check")
+    nodes = {n["speaker"]}
+    if sense:
+        nodes.add(n["sense"])
+    sink = f"sgv2.voicing.{m}"
+    required = nodes | expected | {sink, n["protect"], n["protect_out"]}
+    if required - expected:
+        raise wiring.Refused("incomplete generated speaker graph: " + ", ".join(sorted(required - expected)))
     try:
         uid = int(conf.get("SGV2_UID", ""))
     except ValueError:
         return f"{QUANTUM}-frame quantum locked (config); no seat user: no live pilot"
     if not os.path.exists(f"/run/user/{uid}/pipewire-0"):
         return f"{QUANTUM}-frame quantum locked (config); no session PipeWire: no live pilot"
-    before = pw_errors(uid, nodes | expected)
-    if not before or n["speaker"] not in before:
+    initial = pw_errors(uid, required)
+    # The distribution's legacy graph also uses the RawSpeakers name.
+    if initial.keys() <= {n["protect"]}:
         return f"{QUANTUM}-frame quantum locked (config); the v2 graph is not running: no live pilot"
-    missing = expected - before.keys()
-    if missing:
-        raise wiring.Refused("the speaker graph did not load its configured nodes: " + ", ".join(sorted(missing)))
-    before = {k: v for k, v in before.items() if k in nodes}
+
+    def counters(snapshot):
+        # A zero delta is evidence only for the same, complete graph.
+        missing = required - snapshot.keys()
+        if missing:
+            raise wiring.Refused("missing speaker graph nodes: " + ", ".join(sorted(missing)))
+        changed = [k for k in required if snapshot[k][0] != initial[k][0]]
+        if changed:
+            raise wiring.Refused("speaker graph nodes changed: " + ", ".join(sorted(changed)))
+        return {k: snapshot[k][1] for k in nodes}
+
+    before = counters(initial)
     # xruns since the graph started (PipeWire counts every one; pw-top's ERR).
     # A start the kernel refused before the grant (it logs how many) counts
     # once on the speaker node and plays nothing: those are not xruns. Each
@@ -1658,7 +1706,6 @@ def verify_graph(args):
     if started:
         raise wiring.Refused("the speaker graph has xrun since it started: "
                              + ", ".join(f"{k} {v} beyond one per start" for k, v in sorted(started.items())))
-    sink = f"sgv2.voicing.{m}"
     # Provisioning checks this rate against the tuning used to generate
     # the graph and to open the hardware PCMs.
     rate = blob_rate(args.params)
@@ -1670,28 +1717,30 @@ def verify_graph(args):
     # starts follow it while the amps stay up
     _pilot(uid, sink, rate, zeros)
     time.sleep(0.3)
-    before = pw_errors(uid, nodes) or before
+    awake = counters(pw_errors(uid, required))
+    if any(awake[k] < before[k] for k in nodes):
+        raise wiring.Refused("speaker graph counters reset during wake")
     for _ in range(PILOT_STARTS):
         _pilot(uid, sink, rate, zeros)
         time.sleep(0.3)
     time.sleep(0.5)
-    after = pw_errors(uid, nodes) or {}
-    grew = {k: after.get(k, 0) - before.get(k, 0) for k in nodes if k in before}
+    after = counters(pw_errors(uid, required))
+    grew = {k: after[k] - awake[k] for k in nodes}
     bad = {k: v for k, v in grew.items() if v != 0}
     if bad:
         raise wiring.Refused("the speaker graph xruns when a stream starts: "
                              + ", ".join(f"{k} +{v}" for k, v in sorted(bad.items()))
                              + f" over {PILOT_STARTS} silent pilot starts")
+    args.live_pilot_verified = True
     return f"{QUANTUM}-frame quantum locked; {PILOT_STARTS} silent pilot starts, no xrun on {', '.join(sorted(grew))}"
 
 
 def _pilot(uid, sink, rate, zeros):
     """One zero-sample stream into the voicing input: start, play, stop."""
-    import pwd as _pwd
-    name = _pwd.getpwuid(uid).pw_name
-    pre = _runuser_prefix(uid, name)
-    cmd = pre + ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "pw-cat", "--playback", "--raw", "--target", sink,
-                 "--rate", str(rate), "--channels", str(PILOT_CHANNELS), "--format", "f32", "-"]
+    # A disappearing target must fail the check, never wake a fallback sink.
+    props = {"node.dont-fallback": True, "node.dont-reconnect": True, "node.dont-move": True}
+    cmd = seat_command(uid, ["pw-cat", "--playback", "--raw", "--target", sink, "-P", json.dumps(props),
+                             "--rate", str(rate), "--channels", str(PILOT_CHANNELS), "--format", "f32", "-"])
     p = subprocess.run(cmd, input=zeros, capture_output=True, timeout=15)
     if p.returncode:
         raise Cannot(f"the silent pilot stream did not run: {p.stderr.decode(errors='replace').strip()[-200:]}")
@@ -1720,6 +1769,8 @@ def cmd_verify(args):
                 break
             if name == "hardware":
                 out["wiring_hash"] = res[0].get("wiring", "-")
+            if name == "graph":
+                out["graph_scope"] = "live-pilot" if args.live_pilot_verified else "configuration-only"
             detail = res[1] if isinstance(res, tuple) else res
             out["steps"].append({"name": name, "result": "pass", "detail": detail})
         else:

@@ -76,19 +76,23 @@ class Verify(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def bind(self, result="pass"):
+    def bind(self, result="pass", amps=6, wired=12, sense=12, key="j414"):
         rec = {"schema": 1, "version": sgsc.VERSION, "result": result, "board": "j414s", "kernel": KERNEL,
-               "params_sha256": sgsc.sha256(self.params), "wiring": "w1", "card": "c", "speaker_dev": 1, "sense_dev": 2, "amps": 6, "sense": 12,
-               "family": "sn012776", "key": "j414", "method": "derived",
+               "params_sha256": sgsc.sha256(self.params), "wiring": "w1", "card": "c", "speaker_dev": 1, "sense_dev": 2, "amps": amps, "sense": wired,
+               "family": "sn012776", "key": key, "method": "derived",
                "reasons": [] if result == "pass" else ["sense channel 3 stayed live"]}
         with open(os.path.join(self.state, "selfcheck.bind"), "w") as f:
             f.write(sgsc.bind_lines(rec))
         with open(os.path.join(self.state, "selfcheck.json"), "w") as f:
-            json.dump({"record": rec, "machine": rec}, f)
+            machine = dict(rec, sense=sense, plugin=sgsc.wiring.PLUGINS.get((amps, sense)))
+            json.dump({"record": rec, "machine": machine}, f)
 
     def graph_conf(self, quantum=512, lock=True):
         with open(os.path.join(self.graph, "pipewire", "sgv2-j414.conf"), "w") as f:
             f.write(f"node.force-quantum = {quantum}\n" + ("node.lock-quantum = true\n" if lock else ""))
+            for name in ("alsa_output.platform-sound.RawSpeakers", "sgv2.protect.j414.out",
+                         "sgv2.voicing.j414", "sgv2.voicing.j414.out", "sgv2.speaker.j414", "sgv2.sense.j414"):
+                f.write(f'node.name = "{name}"\n')
 
     def run_verify(self, tool_out, tool_rc=0):
         argv = ["speakerguardd-selfcheck", "verify", "--params", self.params, "--state", self.state,
@@ -118,6 +122,7 @@ class Verify(unittest.TestCase):
         # the tuning source comes from the units' configuration
         self.assertEqual(self.tool_cmd[-2:], ["--bundle", "/x"])
         self.assertIn("no session PipeWire", out["steps"][-1]["detail"])
+        self.assertEqual(out["graph_scope"], "configuration-only")
         # the microphone's verdict is beside the result: no blob here
         self.assertEqual(out["mic"]["result"], "absent")
 
@@ -176,6 +181,18 @@ class Verify(unittest.TestCase):
         code, out = self.run_verify(voicing())
         self.assertEqual(code, 1)
         self.assertIn("512-frame quantum", out["steps"][-1]["detail"])
+
+    def test_configuration_without_session_still_requires_the_sense_stage(self):
+        self.bind()
+        self.graph_conf()
+        path = os.path.join(self.graph, "pipewire", "sgv2-j414.conf")
+        with open(path) as f:
+            lines = [line for line in f if "sgv2.sense." not in line]
+        with open(path, "w") as f:
+            f.writelines(lines)
+        code, out = self.run_verify(voicing())
+        self.assertEqual(code, 1)
+        self.assertIn("sense stage", out["steps"][-1]["detail"])
 
     def test_legacy_only_kernel_cannot_run(self):
         self.bind()
@@ -279,7 +296,9 @@ class Pilot(unittest.TestCase):
         self.rate = 44100
         with open(self.params, "wb") as f:
             f.write(b"SGV2PRM\0" + bytes(16) + self.rate.to_bytes(4, "little"))
-        self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params)
+        self.state = self.tmp.name
+        Verify.bind(self)
+        self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params, state=self.state)
         self.refused = 0
         self.grants = 0
 
@@ -291,8 +310,14 @@ class Pilot(unittest.TestCase):
         pilots = []
 
         def fake_run(cmd, *a, **k):
+            for key in ("PIPEWIRE_NODE", "PIPEWIRE_PROPS", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"):
+                self.assertEqual(cmd[cmd.index(key) - 1], "-u")
             if "pw-top" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, next(seq), "")
+                top = next(seq)
+                # The real batch command emits two refreshes. A tuple can
+                # model a truncated run or different snapshots.
+                output = "".join(top) if isinstance(top, tuple) else (top or "") * 2
+                return subprocess.CompletedProcess(cmd, 1 if top is None else 0, output, "")
             if "pw-cat" in cmd:
                 pilots.append((cmd, k["input"]))
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
@@ -305,19 +330,111 @@ class Pilot(unittest.TestCase):
                 mock.patch.object(sgsc.os.path, "exists", lambda p: True):
             try:
                 return sgsc.verify_graph(self.args), pilots
-            except sgsc.wiring.Refused as e:
+            except (sgsc.wiring.Refused, sgsc.Cannot) as e:
                 return e, pilots
 
     def test_clean(self):
         r, pilots = self.live([self.top(0, 0), self.top(0, 0), self.top(0, 0)])
         self.assertIn("no xrun", r)
+        self.assertIs(self.args.live_pilot_verified, True)
         # one pilot wakes the path, then the counted ones
         self.assertEqual(len(pilots), sgsc.PILOT_STARTS + 1)
         # silent: every pilot sample is zero
         for cmd, payload in pilots:
+            self.assertEqual(cmd[cmd.index("--target") + 1], "sgv2.voicing.j414")
+            props = json.loads(cmd[cmd.index("-P") + 1])
+            for key in ("node.dont-fallback", "node.dont-reconnect", "node.dont-move"):
+                self.assertIs(props[key], True)
             self.assertEqual(cmd[cmd.index("--rate") + 1], str(self.rate))
             self.assertEqual(len(payload), int(self.rate * sgsc.PILOT_S) * 2 * 4)
             self.assertFalse(any(payload))
+
+    def test_cannot_read_counters(self):
+        clean = self.top(0, 0)
+        for index, count in enumerate((0, 1, sgsc.PILOT_STARTS + 1)):
+            for unreadable in (None, "", (clean,)):
+                with self.subTest(index=index, unreadable=unreadable):
+                    tops = [clean] * 3
+                    tops[index] = unreadable
+                    result, pilots = self.live(tops)
+                    self.assertIsInstance(result, sgsc.Cannot)
+                    self.assertEqual(len(pilots), count)
+
+    def test_missing_zero_counters_never_count_as_zero(self):
+        clean = self.top(0, 0)
+        header = clean.splitlines(keepends=True)[0]
+        for index, count in ((1, 1), (2, sgsc.PILOT_STARTS + 1)):
+            for missing in (header, clean.replace("sgv2.speaker.j414", "other"),
+                            clean.replace("sgv2.sense.j414", "other"), self.top(0, "?"),
+                            self.top(0, 0, missing=(self.stages[1],))):
+                with self.subTest(index=index, missing=missing):
+                    tops = [clean] * 3
+                    # pw-top -n 2 can still contain the lost node in its first refresh.
+                    tops[index] = (clean, missing)
+                    result, pilots = self.live(tops)
+                    self.assertIsInstance(result, sgsc.wiring.Refused)
+                    self.assertEqual(len(pilots), count)
+
+    def test_same_name_different_node_or_duplicate_counter_is_refused(self):
+        clean = self.top(0, 0)
+        for changed in (clean.replace("R   61", "R   79"), clean + clean.splitlines()[2] + "\n",
+                        clean.replace("R   61", "E   61"), clean.replace("R   61", "R   60")):
+            with self.subTest(changed=changed):
+                result, _ = self.live([clean, clean, changed])
+                self.assertIsInstance(result, sgsc.wiring.Refused)
+
+    def test_lost_voicing_target_in_config_cannot_start_a_pilot(self):
+        graph = os.path.join(self.tmp.name, "pipewire", "sgv2-j414.conf")
+        with open(graph) as f:
+            lines = [line for line in f if '"sgv2.voicing.j414"' not in line]
+        with open(graph, "w") as f:
+            f.writelines(lines)
+        result, pilots = self.live([self.top(0, 0)])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(pilots, [])
+
+    def test_counter_reset_during_wake_is_not_a_clean_start(self):
+        self.grants = 1
+        result, pilots = self.live([self.top(1, 1), self.top(0, 0)])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(len(pilots), 1)
+
+    def test_partial_graph_before_wake_is_not_an_absent_graph(self):
+        clean = self.top(0, 0)
+        result, pilots = self.live([clean.replace("sgv2.speaker.j414", "other")])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(pilots, [])
+        header = clean.splitlines(keepends=True)[0]
+        legacy = next(line for line in clean.splitlines() if "RawSpeakers" in line)
+        for absent in (header, header + legacy + "\n"):
+            result, pilots = self.live([absent])
+            self.assertIn("no live pilot", result)
+            self.assertIs(self.args.live_pilot_verified, False)
+            self.assertEqual(pilots, [])
+
+    def test_speaker_without_sense_in_generated_graph(self):
+        graph = os.path.join(self.tmp.name, "pipewire", "sgv2-j414.conf")
+        with open(graph) as f:
+            lines = [line for line in f if "sgv2.sense." not in line]
+        with open(graph, "w") as f:
+            f.writelines(lines)
+        missing = self.top(0, 0).replace("sgv2.sense.j414", "other")
+        result, pilots = self.live([missing] * 3)
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(pilots, [])
+        # A no-sense plugin is valid even with physical sense wiring.
+        Verify.bind(self, amps=4, wired=8, sense=0)
+        result, pilots = self.live([missing] * 3)
+        self.assertIn("no xrun on sgv2.speaker.j414", result)
+        self.assertEqual(len(pilots), sgsc.PILOT_STARTS + 1)
+
+    def test_mismatched_or_impossible_graph_description_prevents_pilot(self):
+        for overrides in (dict(key="j715"), dict(sense=0), dict(wired=8)):
+            with self.subTest(overrides=overrides):
+                Verify.bind(self, **overrides)
+                result, pilots = self.live([])
+                self.assertIsInstance(result, sgsc.wiring.Refused)
+                self.assertEqual(pilots, [])
 
     def test_zero_parameter_rate_is_refused_before_any_pilot(self):
         with open(self.params, "r+b") as f:
