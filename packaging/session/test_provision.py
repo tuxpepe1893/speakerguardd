@@ -1876,6 +1876,9 @@ class Sleep(Base):
                 return self.states.get(nid)
 
             def of_type(self, t):
+                if t == "Node":
+                    return [{"id": self.node_id(name), "info": {"props": {"node.name": name}}}
+                            for name in ("sgv2.speaker.j413", "sgv2.sense.j413")]
                 return [{"id": 11, "info": {"props": {"node.id": 10}}},
                         {"id": 21, "info": {"props": {"node.id": 20}}}] if t == "Port" else []
 
@@ -1931,16 +1934,10 @@ class UserManager(unittest.TestCase):
 
     def test_reaches_the_user_bus_as_the_user(self):
         me = pwd.getpwuid(os.getuid())
-        rt = tempfile.mkdtemp()
         calls = []
-        real_run, real_exists = prov.subprocess.run, prov.os.path.exists
-        try:
-            prov.subprocess.run = lambda cmd, **kw: calls.append((cmd, kw)) or prov.subprocess.CompletedProcess(cmd, 0, "", "")
-            prov.os.path.exists = lambda p: p == f"/run/user/{me.pw_uid}/bus" or real_exists(p)
+        run = lambda cmd, **kw: calls.append((cmd, kw)) or prov.subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(prov.subprocess, "run", run), mock.patch.object(prov.os, "lstat"):
             r = prov.user_systemctl(me.pw_name, "show", "pipewire.service")
-        finally:
-            prov.subprocess.run, prov.os.path.exists = real_run, real_exists
-            shutil.rmtree(rt)
         self.assertEqual(r.returncode, 0)
         cmd, kw = calls[0]
         self.assertNotIn("--machine", " ".join(cmd))
@@ -1949,16 +1946,23 @@ class UserManager(unittest.TestCase):
         self.assertEqual(kw["env"]["XDG_RUNTIME_DIR"], f"/run/user/{me.pw_uid}")
         self.assertEqual(kw["env"]["DBUS_SESSION_BUS_ADDRESS"], f"unix:path=/run/user/{me.pw_uid}/bus")
 
-    def test_no_user_bus_is_no_session(self):
+    def test_absent_runtime_is_no_session(self):
         me = pwd.getpwuid(os.getuid())
-        real_exists = prov.os.path.exists
-        try:
-            prov.os.path.exists = lambda p: False if p.startswith("/run/user/") else real_exists(p)
+        with mock.patch.object(prov.os, "lstat", side_effect=FileNotFoundError), \
+                mock.patch.object(prov.subprocess, "run") as run:
             r = prov.user_systemctl(me.pw_name, "show", "pipewire.service")
-        finally:
-            prov.os.path.exists = real_exists
+        self.assertIsInstance(r, prov.NoUserManager)
         self.assertNotEqual(r.returncode, 0)
+        run.assert_not_called()
 
+    def test_unreadable_runtime_or_missing_bus_cannot_prove_no_session(self):
+        me = pwd.getpwuid(os.getuid())
+        for errors in ([PermissionError], [None, PermissionError], [None, FileNotFoundError]):
+            with self.subTest(errors=errors), mock.patch.object(prov.os, "lstat", side_effect=errors), \
+                    mock.patch.object(prov.subprocess, "run") as run:
+                with self.assertRaises(prov.Failed):
+                    prov.unit_states(me.pw_name, prov.SESSION_UNITS, stopping=True)
+                run.assert_not_called()
 
 
 class FakeUserManager:
@@ -1983,7 +1987,7 @@ class FakeUserManager:
         self.calls.append((self.now, a))
         self.now += 0.05
         if not self.session:
-            return types.SimpleNamespace(returncode=1, stdout="", stderr="no user bus")
+            return prov.NoUserManager([], 1, "", "no runtime directory")
         if a[0] == "show":
             # PipeWire's stop waits for WirePlumber's (WirePlumber is ordered after it)
             for u in ("pipewire.service", "pipewire.socket"):
@@ -2132,6 +2136,86 @@ class SessionStopStart(unittest.TestCase):
             self.assertEqual(prov.session_start(self.p, "g.service"), [])
         self.assertFalse(os.path.exists(self.p.session_stopped))
         self.assertEqual(m.verbs(), [])
+
+    def test_missing_or_ambiguous_state_refuses_before_and_during_stop(self):
+        def change(text, old, new):
+            self.assertIn(old, text)
+            return text.replace(old, new, 1)
+
+        cases = {
+            "empty": lambda text: "",
+            "unreadable": lambda text: None,
+            "partial": lambda text: text.split("\n\n", 1)[1],
+            "duplicate": lambda text: text + "\n" + text.split("\n\n", 1)[0],
+            "extra field": lambda text: text + "ActiveState=inactive\n",
+            "wrong unit": lambda text: change(text, self.ALL[0], "unrelated.service"),
+            "missing state": lambda text: change(text, "ActiveState=", "Missing="),
+            "unrecognized state": lambda text: change(text, "ActiveState=", "ActiveState=unknown-"),
+            "bad load": lambda text: change(text, "LoadState=loaded", "LoadState=error"),
+            "failed": lambda text: text,
+            "timeout": lambda text: text,
+        }
+        args = types.SimpleNamespace(user="u", stop_grace=0, kill_wait=0)
+        for during in (False, True):
+            for case, edit in cases.items():
+                m = FakeUserManager(active=self.ALL, hung={"wireplumber.service"})
+
+                def mgr(user, *a, timeout=60):
+                    r = m(user, *a, timeout=timeout)
+                    if a[0] == "show" and ("stop" in m.verbs()) == during:
+                        r.returncode = {"failed": 1, "timeout": 124}.get(case, 0)
+                        r.stdout = edit(r.stdout)
+                    return r
+
+                mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+                with self.subTest(case=case, during=during), self.manager(mgr):
+                    self.assertEqual(prov.cmd_session_stop(args, self.p), 1)
+                    self.assertEqual(m.verbs(), ["stop"] if during else [])
+                    self.assertEqual(os.path.exists(self.p.session_stopped), during)
+                    if during:
+                        self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+                        os.unlink(self.p.session_stopped)
+
+    def test_manager_loss_or_new_start_during_stop_blocks_handover(self):
+        for loss in (True, False):
+            m = FakeUserManager(active={"pipewire.socket"})
+
+            def mgr(user, *a, timeout=60):
+                r = m(user, *a, timeout=timeout)
+                if a[0] == "stop":
+                    m.session = not loss
+                    m.state["wireplumber.service"] = "active"
+                return r
+
+            mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+            with self.subTest(loss=loss), self.manager(mgr):
+                self.assertFalse(prov.release_host(self.p, "u"))
+                self.assertEqual(m.verbs(), ["stop"])
+                self.assertEqual(prov.read_session_record(self.p), ("u", ["pipewire.socket"]))
+
+    def test_readable_idle_session_needs_no_stop(self):
+        m = FakeUserManager(active=())
+        m.state["wireplumber.service"] = "failed"
+        with self.manager(m):
+            self.assertTrue(prov.release_host(self.p, "u"))
+        self.assertEqual(m.verbs(), [])
+
+    def test_restarted_socket_does_not_receive_a_kill(self):
+        m = FakeUserManager(active=self.ALL, hung={"wireplumber.service"})
+
+        def mgr(user, *a, timeout=60):
+            r = m(user, *a, timeout=timeout)
+            # The first poll observed it down. A new socket is not part of
+            # the stop request, even under the same unit name.
+            if a[0] == "show" and "stop" in m.verbs():
+                m.state["pipewire-pulse.socket"] = "active"
+            return r
+
+        mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+        with self.manager(mgr):
+            prov.session_restart(self.p, "u", "g.service")
+            self.assertEqual(m.verbs(), ["stop"])
+            self.assertTrue(os.path.exists(self.p.session_stopped))
 
     def test_failed_graph_unit_blocks_session_start_and_preserves_retry(self):
         m = FakeUserManager(active=self.ALL)
