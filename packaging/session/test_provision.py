@@ -434,6 +434,201 @@ class Provision(Base):
         self.assertEqual(self.run_(bundle=os.path.join(self.t, "a b")), 1)
 
 
+class PrivateSpeakerCard(Base):
+    """Exercise the real card and PCM parsers using a synthetic out-of-root card."""
+
+    def setUp(self):
+        super().setUp()
+        self.board("j715")
+        self.ctl({"board": "j715", "aid": "AID38"})
+        self.bundle = os.path.join(self.t, "bundle")
+        os.mkdir(self.bundle, 0o700)
+        sysfs = os.path.join(self.t, "sys")
+        proc = os.path.join(self.t, "asound")
+        self.card = os.path.join(proc, "card4")
+        os.makedirs(os.path.join(sysfs, "card4", "device"))
+        os.symlink(os.path.join(self.dt, "sound"), os.path.join(sysfs, "card4", "device", "of_node"))
+        open(os.path.join(sysfs, "card4", "controlC4"), "w").close()
+        for pcm, name in (("pcm9p", "Secondary (*)"), ("pcm7c", "Speaker Sense")):
+            os.makedirs(os.path.join(self.card, pcm))
+            with open(os.path.join(self.card, pcm, "info"), "w") as f:
+                f.write(f"id: {name}\n")
+        self.cards = os.path.join(proc, "cards")
+        self.card_id("AppleJ715", "MacBook Air J715")
+        self.patch(prov, "DT", self.dt)
+        self.patch(prov, "LIVE_ASOUND", proc)
+        self.patch(prov, "tuning_cli", lambda args: self.cli)
+        self.patch(prov, "resolve_seat_user", lambda *a, **kw: (ME.pw_name, "seat0"))
+        find = self.saved[prov, "find_card"]
+
+        def find_fixture(hw, want, wait, **kw):
+            self.assertEqual(kw, {"dt": self.dt, "proc": proc})
+            return find(hw, want, wait, sysfs=sysfs, **kw)
+
+        self.patch(prov, "find_card", find_fixture)
+        self.patch(prov.wiring, "speaker_devices", self.saved[prov.wiring, "speaker_devices"])
+        read_dt = prov.wiring.read_dt
+        self.patch(prov.wiring, "read_dt", lambda dt: read_dt(dt, sysfs=os.path.join(self.t, "i2c")))
+        self.unrelated = mock.Mock(side_effect=AssertionError("unexpected provisioning action"))
+        for name in ("mic_step", "spatial_step", "speaker_route", "ensure_pipewire_graph_requirement", "user_systemctl"):
+            self.patch(prov, name, self.unrelated)
+
+    def card_id(self, card, name):
+        with open(os.path.join(self.card, "id"), "w") as f:
+            f.write(f"{card}\n")
+        with open(self.cards, "w") as f:
+            f.write(f" 4 [{card:<15}]: macaudio - {name}\n")
+
+    def private(self, **changes):
+        options = dict(private_speaker_card=4, force=True, bundle=self.bundle, etc="/etc",
+                       tuning_cli="aurora-speaker-tuning")
+        options.update(changes)
+        with mock.patch.dict(os.environ, SGV2_PROVISION_ROOT=""):
+            return self.run_(**options)
+
+    def test_live_metadata_with_private_outputs(self):
+        import gen
+        self.assertEqual(self.private(), 0)
+        self.unrelated.assert_not_called()
+        report = self.record()
+        self.assertEqual((report["card"], report["speaker_dev"], report["sense_dev"]), ("AppleJ715", 9, 7))
+        self.assertFalse(os.path.exists(self.p.proc_asound))
+        self.assertIn("--card AppleJ715 --pcm 9 ", prov.read_kv(self.p.conf)["SGV2_ARGS"])
+        with open(os.path.join(self.p.raw, gen.RAW_RULES)) as f:
+            rules = f.read()
+        self.assertIn("MacBook Air J715", rules)
+        self.assertIn("asahi.hide-device = true", rules)
+        self.assertEqual(self.private(), 1)  # never reuse the previous root
+        self.assertEqual(self.record(), report)
+
+    def test_board_variant_uses_sound_node_model_and_pcm_direction(self):
+        # The card model comes from the sound node, not the board suffix.
+        # ALSA can use the same device number in opposite directions.
+        self.board("j316s")
+        self.ctl({"board": "j316s"})
+        self.card_id("AppleJ316", "Test Mac J316")
+        os.rename(os.path.join(self.card, "pcm7c"), os.path.join(self.card, "pcm9c"))
+        self.assertEqual(self.private(), 0)
+        report = self.record()
+        self.assertEqual((report["card"], report["speaker_dev"], report["sense_dev"]), ("AppleJ316", 9, 9))
+        self.assertIn("--card AppleJ316 --pcm 9 ", prov.read_kv(self.p.conf)["SGV2_ARGS"])
+        self.unrelated.assert_not_called()
+
+    def test_refuse_unsafe_layout_before_compilation(self):
+        for change in (dict(root=""), dict(force=False), dict(bundle=""), dict(dt="/other"),
+                       dict(private_speaker_card=-1), dict(bundle=self.t), dict(etc="/other"),
+                       dict(tuning_cli=self.cli)):
+            with self.subTest(change=change):
+                self.assertEqual(self.private(**change), 1)
+        for path in (self.t, self.bundle):
+            os.chmod(path, 0o755)
+            self.assertEqual(self.private(), 1)
+            os.chmod(path, 0o700)
+        os.rmdir(self.bundle)
+        os.symlink(self.t, self.bundle)
+        self.assertEqual(self.private(), 1)
+        os.unlink(self.bundle)
+        os.mkdir(self.bundle, 0o700)
+        os.symlink(self.t, self.root)
+        self.assertEqual(self.private(), 1)
+        self.assertEqual(self.calls(), [])
+        self.unrelated.assert_not_called()
+
+    def test_explicit_scratch_rejects_environment_redirect(self):
+        args = self.args(private_speaker_card=4, force=True, bundle=self.bundle, etc="/etc",
+                         tuning_cli="aurora-speaker-tuning")
+        with mock.patch.dict(os.environ, SGV2_PROVISION_ROOT=self.root):
+            self.assertEqual(prov.cmd_run(args, self.p), 1)
+        self.assertFalse(os.path.lexists(self.root))
+        self.assertEqual(self.calls(), [])
+        self.unrelated.assert_not_called()
+
+    def assert_refused(self, **changes):
+        self.assertEqual(self.private(**changes), 1)
+        self.assertFalse(os.path.exists(self.p.params))
+        self.assertFalse(os.path.exists(self.p.conf))
+        self.assertFalse(os.path.exists(self.p.raw))
+        self.unrelated.assert_not_called()
+
+    def test_mismatched_dt_or_bundle_refuses(self):
+        self.board("j316s")
+        self.assert_refused()  # bundle for a different board
+        self.assertNotIn("compile", self.calls())
+        shutil.rmtree(self.root)
+        self.ctl({"board": "j316s"})
+        self.assert_refused()  # matching bundle, ALSA ID for a different sound node
+        self.assertIn("does not match the device tree", self.record()["reasons"][0])
+
+    def test_two_speaker_nodes_refuse_before_compilation(self):
+        shutil.copytree(os.path.join(self.dt, "sound"), os.path.join(self.dt, "other-sound"))
+        self.assert_refused()
+        self.assertIn("2 apple,macaudio cards", self.record()["reasons"][0])
+        self.assertEqual(self.calls(), [])
+
+    def test_mismatched_card_header_or_binding_refuses(self):
+        with open(self.cards, "w") as f:
+            f.write(" 4 [AppleJack      ]: macaudio - Test Mac Jack\n")
+        self.assert_refused()
+        shutil.rmtree(self.root)
+        self.card_id("AppleJ715", "MacBook Air J715")
+        os.unlink(os.path.join(self.t, "sys", "card4", "device", "of_node"))
+        self.assert_refused()
+
+    def test_ambiguous_pcm_identity_refuses(self):
+        with open(os.path.join(self.card, "pcm7c", "info"), "a") as f:
+            f.write("id: Other\n")
+        self.assert_refused()
+
+    def test_changed_endpoints_between_observations_refuse(self):
+        # Move the capture endpoint after the first snapshot, while both
+        # snapshots still describe a dedicated card with the same ID.
+        write = prov.write_conf
+
+        def renumber(*args):
+            write(*args)
+            os.rename(os.path.join(self.card, "pcm7c"), os.path.join(self.card, "pcm8c"))
+
+        with mock.patch.object(prov, "write_conf", renumber):
+            self.assert_refused()
+        self.assertIn("changed during private provisioning", self.record()["reasons"][0])
+
+    def test_wrong_card_or_missing_sense_refuses(self):
+        for fault in ("index", "card", "sense", "extra", "changed"):
+            with self.subTest(fault=fault):
+                if fault == "card":
+                    with open(os.path.join(self.card, "id"), "w") as f:
+                        f.write("AppleJack\n")
+                if fault == "sense":
+                    os.rename(os.path.join(self.card, "pcm7c"), os.path.join(self.card, "absent"))
+                if fault == "extra":
+                    os.mkdir(os.path.join(self.card, "pcm8p"))
+                    with open(os.path.join(self.card, "pcm8p", "info"), "w") as f:
+                        f.write("id: Other\n")
+                with contextlib.ExitStack() as stack:
+                    if fault == "changed":
+                        stack.enter_context(mock.patch.object(prov, "find_card",
+                                                              side_effect=[(4, "AppleJ715"), (5, "AppleJ715")]))
+                    self.assert_refused(private_speaker_card=3 if fault == "index" else 4)
+                shutil.rmtree(self.root)
+                if fault == "card":
+                    with open(os.path.join(self.card, "id"), "w") as f:
+                        f.write("AppleJ715\n")
+                if fault == "sense":
+                    os.rename(os.path.join(self.card, "absent"), os.path.join(self.card, "pcm7c"))
+                if fault == "extra":
+                    shutil.rmtree(os.path.join(self.card, "pcm8p"))
+
+    def test_cli_refuses_redirects_and_unrelated_commands(self):
+        for argv in (["run", "--private-speaker-card", "4", "--force", "--bundle", self.bundle],
+                     ["status", "--private-speaker-card", "4", "--root", self.root],
+                     ["session-verify"], ["session-verify", "--root", self.root]):
+            with self.subTest(argv=argv), mock.patch.object(sys, "argv", ["provision", *argv]), \
+                    mock.patch.dict(os.environ, SGV2_PROVISION_ROOT=self.root), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exitcode:
+                prov.main()
+            self.assertEqual(exitcode.exception.code, 2)
+
+
 class SeatMovesMeanwhile(Base):
     def test_seat0_changing_during_the_wait_for_the_card(self):
         me = pwd.getpwuid(os.getuid()).pw_name
@@ -1876,6 +2071,9 @@ class Sleep(Base):
                 return self.states.get(nid)
 
             def of_type(self, t):
+                if t == "Node":
+                    return [{"id": self.node_id(name), "info": {"props": {"node.name": name}}}
+                            for name in ("sgv2.speaker.j413", "sgv2.sense.j413")]
                 return [{"id": 11, "info": {"props": {"node.id": 10}}},
                         {"id": 21, "info": {"props": {"node.id": 20}}}] if t == "Port" else []
 
@@ -1931,16 +2129,10 @@ class UserManager(unittest.TestCase):
 
     def test_reaches_the_user_bus_as_the_user(self):
         me = pwd.getpwuid(os.getuid())
-        rt = tempfile.mkdtemp()
         calls = []
-        real_run, real_exists = prov.subprocess.run, prov.os.path.exists
-        try:
-            prov.subprocess.run = lambda cmd, **kw: calls.append((cmd, kw)) or prov.subprocess.CompletedProcess(cmd, 0, "", "")
-            prov.os.path.exists = lambda p: p == f"/run/user/{me.pw_uid}/bus" or real_exists(p)
+        run = lambda cmd, **kw: calls.append((cmd, kw)) or prov.subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(prov.subprocess, "run", run), mock.patch.object(prov.os, "lstat"):
             r = prov.user_systemctl(me.pw_name, "show", "pipewire.service")
-        finally:
-            prov.subprocess.run, prov.os.path.exists = real_run, real_exists
-            shutil.rmtree(rt)
         self.assertEqual(r.returncode, 0)
         cmd, kw = calls[0]
         self.assertNotIn("--machine", " ".join(cmd))
@@ -1949,16 +2141,23 @@ class UserManager(unittest.TestCase):
         self.assertEqual(kw["env"]["XDG_RUNTIME_DIR"], f"/run/user/{me.pw_uid}")
         self.assertEqual(kw["env"]["DBUS_SESSION_BUS_ADDRESS"], f"unix:path=/run/user/{me.pw_uid}/bus")
 
-    def test_no_user_bus_is_no_session(self):
+    def test_absent_runtime_is_no_session(self):
         me = pwd.getpwuid(os.getuid())
-        real_exists = prov.os.path.exists
-        try:
-            prov.os.path.exists = lambda p: False if p.startswith("/run/user/") else real_exists(p)
+        with mock.patch.object(prov.os, "lstat", side_effect=FileNotFoundError), \
+                mock.patch.object(prov.subprocess, "run") as run:
             r = prov.user_systemctl(me.pw_name, "show", "pipewire.service")
-        finally:
-            prov.os.path.exists = real_exists
+        self.assertIsInstance(r, prov.NoUserManager)
         self.assertNotEqual(r.returncode, 0)
+        run.assert_not_called()
 
+    def test_unreadable_runtime_or_missing_bus_cannot_prove_no_session(self):
+        me = pwd.getpwuid(os.getuid())
+        for errors in ([PermissionError], [None, PermissionError], [None, FileNotFoundError]):
+            with self.subTest(errors=errors), mock.patch.object(prov.os, "lstat", side_effect=errors), \
+                    mock.patch.object(prov.subprocess, "run") as run:
+                with self.assertRaises(prov.Failed):
+                    prov.unit_states(me.pw_name, prov.SESSION_UNITS, stopping=True)
+                run.assert_not_called()
 
 
 class FakeUserManager:
@@ -1983,7 +2182,7 @@ class FakeUserManager:
         self.calls.append((self.now, a))
         self.now += 0.05
         if not self.session:
-            return types.SimpleNamespace(returncode=1, stdout="", stderr="no user bus")
+            return prov.NoUserManager([], 1, "", "no runtime directory")
         if a[0] == "show":
             # PipeWire's stop waits for WirePlumber's (WirePlumber is ordered after it)
             for u in ("pipewire.service", "pipewire.socket"):
@@ -2024,8 +2223,8 @@ class FakeUserManager:
 
 class SessionStopStart(unittest.TestCase):
     """aurora-speaker-upgrade stops the seat user's audio session before the
-    kernel's speaker interface switches and starts it after: bounded, with
-    SIGKILL for a unit still stopping after the grace."""
+    kernel's speaker interface switches and starts it after. A supervised
+    switch aborts on a timeout. The ordinary restart has its own escalation."""
 
     ALL = prov.SESSION_UNITS
 
@@ -2100,8 +2299,26 @@ class SessionStopStart(unittest.TestCase):
             out = prov.session_stop(self.p, "u", grace=15, kill_wait=10)
             self.assertEqual(out["stuck"], ["wireplumber.service"])
             self.assertLessEqual(m.now, 15 + 10 + prov.CALL_SLACK_S + 1)
-            a = types.SimpleNamespace(user="u", stop_grace=15, kill_wait=10, etc="/etc")
-            self.assertEqual(prov.cmd_session_stop(a, self.p), 1)
+
+    def test_switch_stop_never_escalates_a_timeout_or_failed_request(self):
+        for fail in (False, True):
+            m = FakeUserManager(active=self.ALL, hung={"wireplumber.service"})
+
+            def mgr(user, *a, timeout=60):
+                r = m(user, *a, timeout=timeout)
+                if fail and a[0] == "stop":
+                    r.returncode = 1
+                return r
+
+            mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+            with self.subTest(fail=fail), self.manager(mgr), \
+                    mock.patch.object(prov, "switch_seat", return_value=("u", "1000", "7", "123")):
+                a = types.SimpleNamespace(stop_grace=1, kill_wait=10)
+                self.assertEqual(prov.cmd_session_stop(a, self.p), 1)
+                self.assertEqual(m.verbs(), ["stop"])
+                self.assertFalse(m.killed)
+                self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+                os.unlink(self.p.session_stopped)
 
     def test_only_what_ran_starts_again(self):
         m = FakeUserManager(active={"pipewire.socket", "pipewire.service", "wireplumber.service"})
@@ -2133,6 +2350,305 @@ class SessionStopStart(unittest.TestCase):
         self.assertFalse(os.path.exists(self.p.session_stopped))
         self.assertEqual(m.verbs(), [])
 
+    @contextlib.contextmanager
+    def switch(self, replies, user=None, manager=None):
+        args = types.SimpleNamespace(user=user, stop_grace=1, kill_wait=1, etc=self.t)
+        pw = types.SimpleNamespace(pw_name="u", pw_uid=1000, pw_shell="/bin/sh")
+        with self.manager(manager or FakeUserManager(active=self.ALL)) as m, \
+                mock.patch.object(prov, "by_name", return_value=pw), \
+                mock.patch.object(prov.subprocess, "run", side_effect=replies):
+            yield m, args
+
+    LOGIN = "Id=7\nName=u\nUser=1000\nClass=user\nSeat=seat0\nActive=yes\nTimestampMonotonic=123\n"
+
+    @staticmethod
+    def reply(text, status=0):
+        return prov.subprocess.CompletedProcess([], status, text, "")
+
+    def test_switch_requires_matching_active_login_before_and_after_stop(self):
+        replies = [self.reply("7\n"), self.reply(self.LOGIN)] * 2
+        with self.switch(replies) as (m, args):
+            self.assertEqual(prov.cmd_session_stop(args, self.p), 0)
+            self.assertEqual(m.verbs(), ["stop"])
+            self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+
+    def test_session_verification_observes_all_units_and_preserves_recovery(self):
+        replies = [self.reply("7\n"), self.reply(self.LOGIN)] * 4
+        with self.switch(replies) as (m, args):
+            self.assertEqual(prov.cmd_session_stop(args, self.p), 0)
+            before = os.lstat(self.p.session_stopped)
+            m.calls.clear()
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 0)
+            self.assertEqual(m.verbs(), [])
+            self.assertEqual(len(m.calls), 1)
+            self.assertEqual(m.calls[0][1][-len(self.ALL):], self.ALL)
+            self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+            after = os.lstat(self.p.session_stopped)
+            self.assertEqual((before.st_ino, before.st_ctime_ns), (after.st_ino, after.st_ctime_ns))
+
+    def test_session_verification_refuses_restarted_socket_missing_manager_or_record(self):
+        seat = ("u", "1000", "7", "123")
+        args = types.SimpleNamespace()
+        with self.manager(FakeUserManager(active=())) as m, mock.patch.object(prov, "switch_seat", return_value=seat):
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            self.assertFalse(os.path.exists(self.p.graph))
+            with prov.host_lock(self.p):
+                pass
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            prov.session_stop(self.p, "u", login="1000:7:123")
+            for unit in self.ALL:
+                with self.subTest(unit=unit):
+                    m.state[unit] = "active"
+                    self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+                    m.state[unit] = "inactive"
+            m.session = False
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            m.session = True
+            self.assertEqual(prov.cmd_session_verify(args, self.p), 0)
+            self.assertEqual(m.verbs(), [])
+            self.assertEqual(prov.read_kv(self.p.session_stopped)["login"], "1000:7:123")
+
+    def test_session_verification_refuses_changed_login_or_even_identical_rewritten_record(self):
+        original = ("u", "1000", "7", "123")
+        other = ("u", "1000", "7", "456")
+        args = types.SimpleNamespace()
+        with self.manager(FakeUserManager(active=())) as m:
+            with prov.host_lock(self.p):
+                prov.session_stop(self.p, "u", login="1000:7:123")
+            for seats in ([other], [original, other]):
+                with mock.patch.object(prov, "switch_seat", side_effect=seats):
+                    self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            with open(self.p.session_stopped) as f:
+                previous = f.read()
+
+            def replace_record(*a, **kw):
+                prov.write_atomic(self.p.session_stopped, previous)
+                return dict.fromkeys(self.ALL, "inactive")
+
+            with mock.patch.object(prov, "switch_seat", return_value=original), \
+                    mock.patch.object(prov, "unit_states", side_effect=replace_record):
+                self.assertEqual(prov.cmd_session_verify(args, self.p), 1)
+            self.assertEqual(m.verbs(), [])
+            self.assertEqual(prov.read_kv(self.p.session_stopped)["login"], "1000:7:123")
+
+    def test_unknown_seat_never_stops_or_signals_audio(self):
+        cases = [[FileNotFoundError()], [prov.subprocess.TimeoutExpired("loginctl", 5)],
+                 [self.reply("7\n", 1)], [self.reply("")], [self.reply("7\n8\n")],
+                 [self.reply("7\n"), self.reply(self.LOGIN, 1)],
+                 [self.reply("7\n"), self.reply(self.LOGIN + "Name=u\n")]]
+        for field, changed in (("Id=7", "Id=8"), ("Active=yes", "Active=no"),
+                               ("Class=user", "Class=greeter"), ("Seat=seat0", "Seat=seat1"),
+                               ("User=1000", "User=1001"), ("Name=u\n", ""), ("123", "0")):
+            cases.append([self.reply("7\n"), self.reply(self.LOGIN.replace(field, changed))])
+        for bad in cases:
+            with self.subTest(replies=bad), self.switch(bad) as (m, args):
+                self.assertEqual(prov.cmd_session_stop(args, self.p), 1)
+                self.assertEqual(m.calls, [])
+
+    def test_requested_or_provisioned_user_cannot_override_the_active_login(self):
+        os.makedirs(self.p.etc, exist_ok=True)
+        for requested, conf in (("other", "SGV2_USER=u\nSGV2_UID=1000"),
+                                ("u", "SGV2_USER=other\nSGV2_UID=1000"),
+                                (None, "SGV2_USER=u\nSGV2_UID=1001"),
+                                (None, "SGV2_USER=u"),
+                                (None, ""), (None, "malformed"),
+                                (None, "SGV2_USER=other\nSGV2_USER=u\nSGV2_UID=1000")):
+            prov.write_atomic(self.p.conf, conf + "\n")
+            with self.subTest(conf=conf), self.switch([self.reply("7"), self.reply(self.LOGIN)], requested) as (m, args):
+                self.assertEqual(prov.cmd_session_stop(args, self.p), 1)
+                self.assertEqual(m.calls, [])
+
+    def test_switch_refuses_if_login_changes_or_cannot_be_rechecked(self):
+        for tail in ([self.reply("7"), self.reply(self.LOGIN.replace("123", "456"))],
+                     [self.reply("8"), self.reply(self.LOGIN.replace("Id=7", "Id=8"))],
+                     [self.reply("", 1)]):
+            with self.subTest(tail=tail), self.switch([self.reply("7"), self.reply(self.LOGIN), *tail]) as (m, args):
+                self.assertEqual(prov.cmd_session_stop(args, self.p), 1)
+                self.assertEqual(m.verbs(), ["stop"])
+                self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+
+    def test_active_login_without_user_manager_cannot_prove_a_stop(self):
+        manager = FakeUserManager(active=(), session=False)
+        with self.switch([self.reply("7"), self.reply(self.LOGIN)], manager=manager) as (m, args):
+            self.assertEqual(prov.cmd_session_stop(args, self.p), 1)
+            self.assertEqual(m.verbs(), [])
+
+    def test_switch_restart_requires_original_login_at_each_step(self):
+        args = types.SimpleNamespace(graph_unit="speakerguardd-v2-graph.service", start_wait=1.0)
+        original = ("u", "1000", "7", "123")
+        other = ("u", "1000", "7", "456")
+        for step in range(4):
+            m = FakeUserManager(active=self.ALL)
+            with self.subTest(step=step), self.manager(m):
+                prov.session_stop(self.p, "u", login="1000:7:123")
+                with mock.patch.object(prov, "switch_seat", side_effect=[original] * step + [other]):
+                    self.assertEqual(prov.cmd_session_start(args, self.p), 1)
+                self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+                starts = [a for _, a in m.calls if a[0] == "start"]
+                self.assertEqual(len(starts), (0, 1, 1, 2)[step])
+                os.unlink(self.p.session_stopped)
+
+    def test_switch_restart_refuses_missing_unbound_or_ambiguous_record(self):
+        args = types.SimpleNamespace(graph_unit="speakerguardd-v2-graph.service", start_wait=1.0)
+        os.makedirs(self.p.graph, exist_ok=True)
+        base = "user=u\nunits=pipewire.service\n"
+        login = "login=1000:7:123\n"
+        for record in (None, base, base + login * 2, base.replace("=u", "=other") + login,
+                       base.replace("pipewire.service", "unknown.service") + login):
+            with self.subTest(record=record), self.manager(FakeUserManager(active=())) as m, \
+                    mock.patch.object(prov, "switch_seat", return_value=("u", "1000", "7", "123")):
+                if record:
+                    prov.write_atomic(self.p.session_stopped, record)
+                self.assertEqual(prov.cmd_session_start(args, self.p), 1)
+                self.assertEqual(m.verbs(), [])
+                if record:
+                    os.unlink(self.p.session_stopped)
+
+    def test_switch_record_survives_other_login_and_ordinary_restart(self):
+        with self.manager(FakeUserManager(active=self.ALL)) as m:
+            prov.session_stop(self.p, "u", login="1000:7:123")
+            for login in ("1000:7:456", None):
+                self.assertTrue(prov.session_stop(self.p, "u", login=login)["stuck"])
+            with self.assertRaises(prov.Failed):
+                prov.session_start(self.p, "g.service")
+            self.assertEqual(prov.read_kv(self.p.session_stopped)["login"], "1000:7:123")
+            self.assertEqual(m.verbs(), ["stop"])
+            m.session = False
+            self.assertFalse(prov.release_host(self.p, "u"))
+            with prov.host_lock(self.p):
+                self.assertIsNone(prov.handover(None, self.p, "next"))
+            self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+
+    def test_switch_stop_rejects_malformed_units_even_for_same_login(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        raw = "user=u\nunits=unknown.service\nlogin=1000:7:123\n"
+        prov.write_atomic(self.p.session_stopped, raw)
+        with self.manager(FakeUserManager(active=self.ALL)) as m:
+            self.assertTrue(prov.session_stop(self.p, "u", login="1000:7:123")["stuck"])
+            self.assertEqual(m.calls, [])
+            with open(self.p.session_stopped) as f:
+                self.assertEqual(f.read(), raw)
+
+    def test_switch_restart_rejects_premature_or_ambiguous_activity(self):
+        args = types.SimpleNamespace(graph_unit="speakerguardd-v2-graph.service", start_wait=1)
+        for premature in (True, False):
+            m = FakeUserManager(active=self.ALL)
+
+            def mgr(user, *a, timeout=60):
+                r = m(user, *a, timeout=timeout)
+                if a[0] == "show" and m.verbs().count("start") == 2:
+                    r.stdout += "\nId=pipewire.service\nLoadState=loaded\nActiveState=failed\n"
+                return r
+
+            mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+            with self.subTest(premature=premature), self.manager(mgr), \
+                    mock.patch.object(prov, "switch_seat", return_value=("u", "1000", "7", "123")):
+                prov.session_stop(self.p, "u", login="1000:7:123")
+                if premature:
+                    m.state["pipewire.service"] = "active"
+                self.assertEqual(prov.cmd_session_start(args, self.p), 1)
+                self.assertEqual(m.verbs().count("start"), 0 if premature else 2)
+                self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+                os.unlink(self.p.session_stopped)
+
+    def test_missing_or_ambiguous_state_refuses_before_and_during_stop(self):
+        def change(text, old, new):
+            self.assertIn(old, text)
+            return text.replace(old, new, 1)
+
+        cases = {
+            "empty": lambda text: "",
+            "unreadable": lambda text: None,
+            "partial": lambda text: text.split("\n\n", 1)[1],
+            "duplicate": lambda text: text + "\n" + text.split("\n\n", 1)[0],
+            "extra field": lambda text: text + "ActiveState=inactive\n",
+            "wrong unit": lambda text: change(text, self.ALL[0], "unrelated.service"),
+            "missing state": lambda text: change(text, "ActiveState=", "Missing="),
+            "unrecognized state": lambda text: change(text, "ActiveState=", "ActiveState=unknown-"),
+            "bad load": lambda text: change(text, "LoadState=loaded", "LoadState=error"),
+            "failed": lambda text: text,
+            "timeout": lambda text: text,
+        }
+        args = types.SimpleNamespace(user="u", stop_grace=0, kill_wait=0)
+        for during in (False, True):
+            for case, edit in cases.items():
+                m = FakeUserManager(active=self.ALL, hung={"wireplumber.service"})
+
+                def mgr(user, *a, timeout=60):
+                    r = m(user, *a, timeout=timeout)
+                    if a[0] == "show" and ("stop" in m.verbs()) == during:
+                        r.returncode = {"failed": 1, "timeout": 124}.get(case, 0)
+                        r.stdout = edit(r.stdout)
+                    return r
+
+                mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+                with self.subTest(case=case, during=during), self.manager(mgr), \
+                        mock.patch.object(prov, "switch_seat", return_value=("u", "1000", "7", "123")):
+                    self.assertEqual(prov.cmd_session_stop(args, self.p), 1)
+                    self.assertEqual(m.verbs(), ["stop"] if during else [])
+                    self.assertEqual(os.path.exists(self.p.session_stopped), during)
+                    if during:
+                        self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+                        os.unlink(self.p.session_stopped)
+
+    def test_manager_loss_or_new_start_during_stop_blocks_handover(self):
+        for loss in (True, False):
+            m = FakeUserManager(active={"pipewire.socket"})
+
+            def mgr(user, *a, timeout=60):
+                r = m(user, *a, timeout=timeout)
+                if a[0] == "stop":
+                    m.session = not loss
+                    m.state["wireplumber.service"] = "active"
+                return r
+
+            mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+            with self.subTest(loss=loss), self.manager(mgr):
+                self.assertFalse(prov.release_host(self.p, "u"))
+                self.assertEqual(m.verbs(), ["stop"])
+                self.assertEqual(prov.read_session_record(self.p), ("u", ["pipewire.socket"]))
+
+    def test_readable_idle_session_needs_no_stop(self):
+        m = FakeUserManager(active=())
+        m.state["wireplumber.service"] = "failed"
+        with self.manager(m):
+            self.assertTrue(prov.release_host(self.p, "u"))
+        self.assertEqual(m.verbs(), [])
+
+    def test_restarted_socket_does_not_receive_a_kill(self):
+        m = FakeUserManager(active=self.ALL, hung={"wireplumber.service"})
+
+        def mgr(user, *a, timeout=60):
+            r = m(user, *a, timeout=timeout)
+            # The first poll observed it down. A new socket is not part of
+            # the stop request, even under the same unit name.
+            if a[0] == "show" and "stop" in m.verbs():
+                m.state["pipewire-pulse.socket"] = "active"
+            return r
+
+        mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+        with self.manager(mgr):
+            prov.session_restart(self.p, "u", "g.service")
+            self.assertEqual(m.verbs(), ["stop"])
+            self.assertTrue(os.path.exists(self.p.session_stopped))
+
+    def test_audio_start_failure_after_graph_keeps_recovery_record(self):
+        m = FakeUserManager(active=self.ALL)
+
+        def fail_start(user, *a, timeout=60):
+            if a[:2] == ("start", "--no-block"):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="start failed")
+            return m(user, *a, timeout=timeout)
+
+        fail_start.monotonic, fail_start.sleep = m.monotonic, m.sleep
+        with self.manager(fail_start):
+            prov.session_stop(self.p, "u")
+            self.assertTrue(prov.session_start(self.p, "g.service", wait=0))
+            self.assertEqual(prov.read_session_record(self.p), ("u", list(self.ALL)))
+        with self.manager(m):
+            self.assertEqual(prov.session_start(self.p, "g.service"), [])
+            self.assertFalse(os.path.exists(self.p.session_stopped))
+
     def test_failed_graph_unit_blocks_session_start_and_preserves_retry(self):
         m = FakeUserManager(active=self.ALL)
         real = m.__call__
@@ -2145,8 +2661,8 @@ class SessionStopStart(unittest.TestCase):
             return real(user, *a, timeout=timeout)
         mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
         args = types.SimpleNamespace(graph_unit="speakerguardd-graph.service", start_wait=1.0)
-        with self.manager(mgr):
-            prov.session_stop(self.p, "u")
+        with self.manager(mgr), mock.patch.object(prov, "switch_seat", return_value=("u", "1000", "7", "123")):
+            prov.session_stop(self.p, "u", login="1000:7:123")
             # First attempt fails: PipeWire stays down, exit code is 1, record stays for retry.
             rc1 = prov.cmd_session_start(args, self.p)
             self.assertEqual(rc1, 1)
@@ -2772,6 +3288,7 @@ class Gate(Base):
         import wiring
         from unittest import mock
         sc = load("sc", "speakerguardd-selfcheck")
+        sc.MARKER = os.path.join(self.t, "runtime", "active")
         self.board("j999")
         self.ctl({"board": "j999", "unit": "lsm2", "aid": "AID44"})
         devices = {"speaker_dev": 7, "sense_dev": None}
@@ -2878,6 +3395,7 @@ class Gate(Base):
         import wiring
         from unittest import mock
         sc = load("sc", "speakerguardd-selfcheck")
+        sc.MARKER = os.path.join(self.t, "runtime", "active")
         self.board("j999")
         self.ctl({"board": "j999", "unit": "lsm2"})
         self.assertEqual(self.run_(), 0)
