@@ -28,13 +28,18 @@ _loader.exec_module(sgsc)
 KERNEL = os.uname().release
 
 
-def voicing(result="pass", steps=None, key="ab" * 32, aid=14):
+def voicing(result="pass", steps=None, key="ab" * 32, aid=14, speaker_id=None):
     steps = steps if steps is not None else [
         {"name": "compiler-gaps", "result": "pass", "detail": "none"},
         {"name": "finite", "result": "pass", "detail": "every sample finite"},
+        {"name": "silence", "result": "pass", "detail": "silent"},
+        {"name": "limiter-ceiling", "result": "pass", "detail": "within ceiling"},
+        {"name": "block-size", "result": "info", "detail": "locked 512-frame quantum required"},
+        {"name": "deterministic", "result": "pass", "detail": "identical from reset"},
         {"name": "macos-parity", "result": "pass", "detail": "within tolerance"},
     ]
-    return json.dumps({"result": result, "key": key, "aid": aid, "law": "cd" * 32, "steps": steps})
+    return json.dumps({"result": result, "key": key, "aid": aid, "speaker_id": speaker_id,
+                       "law": "cd" * 32, "steps": steps})
 
 
 # The j414s case, as the gate records it (numbers only).
@@ -76,19 +81,23 @@ class Verify(unittest.TestCase):
             p.stop()
         self.tmp.cleanup()
 
-    def bind(self, result="pass"):
+    def bind(self, result="pass", amps=6, wired=12, sense=12, key="j414"):
         rec = {"schema": 1, "version": sgsc.VERSION, "result": result, "board": "j414s", "kernel": KERNEL,
-               "params_sha256": sgsc.sha256(self.params), "wiring": "w1", "card": "c", "speaker_dev": 1, "sense_dev": 2, "amps": 6, "sense": 12,
-               "family": "sn012776", "key": "j414", "method": "derived",
+               "params_sha256": sgsc.sha256(self.params), "wiring": "w1", "card": "c", "speaker_dev": 1, "sense_dev": 2, "amps": amps, "sense": wired,
+               "family": "sn012776", "key": key, "method": "derived",
                "reasons": [] if result == "pass" else ["sense channel 3 stayed live"]}
         with open(os.path.join(self.state, "selfcheck.bind"), "w") as f:
             f.write(sgsc.bind_lines(rec))
         with open(os.path.join(self.state, "selfcheck.json"), "w") as f:
-            json.dump({"record": rec, "machine": rec}, f)
+            machine = dict(rec, sense=sense, plugin=sgsc.wiring.PLUGINS.get((amps, sense)))
+            json.dump({"record": rec, "machine": machine, "wiring": {"aid": "AID14"}}, f)
 
     def graph_conf(self, quantum=512, lock=True):
         with open(os.path.join(self.graph, "pipewire", "sgv2-j414.conf"), "w") as f:
             f.write(f"node.force-quantum = {quantum}\n" + ("node.lock-quantum = true\n" if lock else ""))
+            for name in ("alsa_output.platform-sound.RawSpeakers", "sgv2.protect.j414.out",
+                         "sgv2.voicing.j414", "sgv2.voicing.j414.out", "sgv2.speaker.j414", "sgv2.sense.j414"):
+                f.write(f'node.name = "{name}"\n')
 
     def run_verify(self, tool_out, tool_rc=0):
         argv = ["speakerguardd-selfcheck", "verify", "--params", self.params, "--state", self.state,
@@ -117,9 +126,58 @@ class Verify(unittest.TestCase):
         self.assertEqual(out["wiring_hash"], "w1")
         # the tuning source comes from the units' configuration
         self.assertEqual(self.tool_cmd[-2:], ["--bundle", "/x"])
-        self.assertIn("no session PipeWire", out["steps"][-1]["detail"])
+        self.assertIn("private graph: no live pilot", out["steps"][-1]["detail"])
+        self.assertEqual(out["graph_scope"], "configuration-only")
         # the microphone's verdict is beside the result: no blob here
         self.assertEqual(out["mic"]["result"], "absent")
+
+    def test_complete_voicing_with_assembly_id_and_informational_block_size(self):
+        self.bind()
+        self.graph_conf()
+        code, out = self.run_verify(voicing(speaker_id=3))
+        self.assertEqual((code, out["result"]), (0, "pass"), out)
+        self.assertIn("within tolerance", out["steps"][2]["detail"])
+
+    def assert_voicing_stops(self, raw, tool_rc=0, expected=(3, "error")):
+        with mock.patch.object(sgsc, "verify_graph") as graph:
+            code, out = self.run_verify(raw, tool_rc=tool_rc)
+            graph.assert_not_called()
+        self.assertEqual((code, out["result"]), expected, out)
+        self.assertNotIn("graph_scope", out)
+
+    def test_each_voicing_step_is_required_exactly_once_with_its_result(self):
+        self.bind()
+        steps = json.loads(voicing())["steps"]
+        for i, step in enumerate(steps):
+            def replace(**changes):
+                return steps[:i] + [dict(step, **changes)] + steps[i + 1:]
+            other = "pass" if step["result"] == "info" else "info"
+            for variant, altered in (("missing", steps[:i] + steps[i + 1:]),
+                                     ("duplicate", steps + [step]), ("wrong result", replace(result=other)),
+                                     ("unknown", replace(name="unexpected")), ("empty", replace(detail=" "))):
+                with self.subTest(name=step["name"], variant=variant):
+                    self.assert_voicing_stops(voicing(steps=altered))
+
+    def test_malformed_voicing_report_never_reaches_graph(self):
+        self.bind()
+        report = json.loads(voicing())
+        for field in report:
+            with self.subTest(missing=field):
+                self.assert_voicing_stops(json.dumps({k: v for k, v in report.items() if k != field}))
+        for field, value in (("key", "ab"), ("law", "x" * 64), ("aid", True), ("aid", 0),
+                             ("speaker_id", False), ("speaker_id", -1), ("speaker_id", 2**32),
+                             ("steps", []), ("steps", [None]), ("steps", {}), ("result", "unknown")):
+            with self.subTest(field=field, value=value):
+                self.assert_voicing_stops(json.dumps(dict(report, **{field: value})))
+        self.assert_voicing_stops('{"result":"refused",' + voicing()[1:])
+        self.assert_voicing_stops(voicing(), tool_rc=2)
+
+    def test_contradictory_voicing_or_wrong_acoustic_id_refused_before_graph(self):
+        self.bind()
+        steps = json.loads(voicing())["steps"]
+        steps[-1]["result"] = "refused"
+        for raw in (voicing(steps=steps), voicing(result="refused"), voicing(aid=15)):
+            self.assert_voicing_stops(raw, expected=(1, "refused"))
 
     def test_the_microphone_verdict_never_changes_the_speakers(self):
         self.bind()
@@ -177,6 +235,18 @@ class Verify(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("512-frame quantum", out["steps"][-1]["detail"])
 
+    def test_configuration_without_session_still_requires_the_sense_stage(self):
+        self.bind()
+        self.graph_conf()
+        path = os.path.join(self.graph, "pipewire", "sgv2-j414.conf")
+        with open(path) as f:
+            lines = [line for line in f if "sgv2.sense." not in line]
+        with open(path, "w") as f:
+            f.writelines(lines)
+        code, out = self.run_verify(voicing())
+        self.assertEqual(code, 1)
+        self.assertIn("sense stage", out["steps"][-1]["detail"])
+
     def test_legacy_only_kernel_cannot_run(self):
         self.bind()
         self.graph_conf()
@@ -189,6 +259,135 @@ class Verify(unittest.TestCase):
         self.bind()
         code, out = self.run_verify(voicing())
         self.assertEqual(code, 2)
+
+
+class SwitchSafety(unittest.TestCase):
+    """Only synthetic controls and captures. Never open a card or start a worker."""
+
+    def test_lapse_ends_renewal_and_invalidates_an_already_captured_run(self):
+        for code in (sgsc.errno.ETIMEDOUT, sgsc.errno.EIO):
+            ctl = mock.Mock()
+            lease = sgsc.Lease(ctl)
+            ctl.write.side_effect = [None, OSError(code, "late failure"), None]
+            with self.subTest(code=code), mock.patch.object(sgsc.os, "sched_setscheduler"), \
+                    mock.patch.object(lease.stop_ev, "wait"), mock.patch.object(lease, "join"):
+                lease.run()
+                self.assertTrue(lease.granted.is_set())
+                self.assertEqual(lease.lapsed, code == sgsc.errno.ETIMEDOUT)
+                with self.assertRaises(sgsc.wiring.Refused):
+                    lease.end()
+                self.assertEqual(ctl.write.call_args_list, [mock.call(sgsc.LEASE_MS)] * 2 + [mock.call(0)])
+
+    def test_release_attempted_even_if_renewal_does_not_join(self):
+        for problem in (None, RuntimeError("join failed")):
+            ctl = mock.Mock()
+            lease = sgsc.Lease(ctl)
+            with self.subTest(problem=problem), mock.patch.object(lease, "join", side_effect=problem), \
+                    mock.patch.object(lease, "is_alive", return_value=True):
+                with self.assertRaises(RuntimeError if problem else sgsc.wiring.Refused):
+                    lease.end()
+                self.assertTrue(lease.stop_ev.is_set())
+                ctl.write.assert_called_once_with(0)
+
+    def test_switch_read_needs_one_successful_boolean(self):
+        for rc, data, result in ((0, "on", "on"), (0, "off", "off"), (1, "on", None),
+                                 (0, "on,off", None), (0, "on\n  : values=off", None), (0, "1", None)):
+            response = subprocess.CompletedProcess([], rc, f"  : values={data}\n", "")
+            with self.subTest(rc=rc, data=data), mock.patch.object(sgsc, "amixer", return_value=response):
+                self.assertEqual(sgsc.switch_get("fake", "switch"), result)
+
+    def test_only_absent_mux_may_skip_lock(self):
+        ctl = object.__new__(sgsc.Control)
+        ctl.fd = 73
+        for code in (sgsc.errno.ENOENT, sgsc.errno.EIO, sgsc.errno.EBUSY):
+            with self.subTest(code=code), mock.patch.object(sgsc.fcntl, "ioctl", side_effect=OSError(code, "lock")):
+                if code == sgsc.errno.ENOENT:
+                    self.assertFalse(ctl.hold("mux", optional=True))
+                else:
+                    with self.assertRaises(sgsc.wiring.Refused):
+                        ctl.hold("mux", optional=True)
+
+    def test_unconfirmed_release_refuses_and_closes_the_owner(self):
+        for fault in ("write", "read", "granted", "thread"):
+            ctl = object.__new__(sgsc.Control)
+            ctl.fd = 73
+            ctl.renewal = mock.Mock()
+            ctl.renewal.is_alive.return_value = fault == "thread"
+            with self.subTest(fault=fault), mock.patch.object(sgsc.os, "close") as close, \
+                    mock.patch.object(ctl, "write", side_effect=OSError() if fault == "write" else None) as write, \
+                    mock.patch.object(ctl, "read", return_value=int(fault == "granted"),
+                                      side_effect=OSError() if fault == "read" else None):
+                with self.assertRaises((sgsc.wiring.Refused, OSError)):
+                    ctl.close()
+                write.assert_called_once_with(0)
+                close.assert_called_once_with(73)
+                self.assertEqual(ctl.fd, -1)
+
+    def test_mux_owner_reads_and_verifies_the_enum(self):
+        ctl = object.__new__(sgsc.Control)
+        ctl.fd = 73
+        labels = [b"Secondary", b"Primary"]
+
+        def ioctl(fd, op, buf):
+            self.assertEqual(fd, ctl.fd)
+            self.assertEqual(buf[:64], ctl._id("mux"))
+            if op == 0xc1105511:  # SNDRV_CTL_IOCTL_ELEM_INFO
+                item, = sgsc.struct.unpack_from("I", buf, 84)
+                sgsc.struct.pack_into("6I64s", buf, 64, 3, access, 1, 0, len(labels), item, labels[item])
+            elif op == 0xc4c85512:  # SNDRV_CTL_IOCTL_ELEM_READ
+                sgsc.struct.pack_into("I", buf, 72, selected)
+            else:
+                self.assertEqual(op, 0xc4c85513)  # write ignored to simulate a failed restoration
+
+        with mock.patch.object(sgsc.fcntl, "ioctl", side_effect=ioctl):
+            access, selected = 0x603, 1
+            self.assertEqual(ctl.mux_route("mux"), (1, 0))
+            with self.assertRaisesRegex(sgsc.wiring.Refused, "did not retain"):
+                ctl.set_route("mux", 0)
+            for access, selected, labels in ((0x203, 1, labels), (0x603, 2, labels),
+                                             (0x603, 0, [b"Secondary", b"Secondary"]),
+                                             (0x603, 0, [b"Primary"])):
+                with self.subTest(access=access, selected=selected, labels=labels), \
+                        self.assertRaises(sgsc.wiring.Refused):
+                    ctl.mux_route("mux")
+
+    def test_failure_paths_never_produce_a_pass_or_leave_the_file_open(self):
+        for fault in ("registers", "read", "route", "capture", "release", "restore"):
+            ctl = mock.Mock()
+            ctl.mux_route.return_value = (0, 1)
+            problem = sgsc.wiring.Refused("injected failure")
+            if fault == "read":
+                ctl.mux_route.side_effect = problem
+            elif fault == "route":
+                ctl.set_route.side_effect = [problem, None]
+            elif fault == "release":
+                ctl.require_released.side_effect = problem
+            elif fault == "restore":
+                ctl.set_route.side_effect = [None, problem]
+            report = {"machine": {"speaker_dev": 7, "sense_dev": 9, "speaker_pcm": 2, "sense_pcm": 4}}
+            errors = ["register mismatch"] if fault == "registers" else []
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(sgsc, "MARKER", os.path.join(tmp, "runtime", "active")), \
+                    mock.patch.object(sgsc, "pcm_state", return_value="closed"), \
+                    mock.patch.object(sgsc, "check_registers", return_value=(errors, {})), \
+                    mock.patch.object(sgsc, "Control", return_value=ctl) as owner, \
+                    mock.patch.object(sgsc, "check_sense", return_value=([], "S24_LE"),
+                                      side_effect=problem if fault == "capture" else None) as sense, \
+                    mock.patch.object(sgsc, "format_errors", return_value=[]), \
+                    mock.patch.object(sgsc, "amixer", side_effect=AssertionError):
+                if fault == "registers":
+                    self.assertEqual(sgsc.active(1, "fake", {"sense": True}, report), errors)
+                    owner.assert_not_called()
+                    sense.assert_not_called()
+                    continue
+                with self.assertRaisesRegex(sgsc.wiring.Refused, "injected failure"):
+                    sgsc.active(1, "fake", {"sense": True}, report)
+                self.assertEqual(sense.call_count, int(fault not in ("read", "route")))
+                expected = [] if fault == "read" else [mock.call("Speaker Playback Mux", 1)]
+                if fault not in ("read", "release"):
+                    expected.append(mock.call("Speaker Playback Mux", 0))
+                self.assertEqual(ctl.set_route.call_args_list, expected)
+                ctl.close.assert_called_once_with()
 
 
 class LeaseInterface(unittest.TestCase):
@@ -279,45 +478,152 @@ class Pilot(unittest.TestCase):
         self.rate = 44100
         with open(self.params, "wb") as f:
             f.write(b"SGV2PRM\0" + bytes(16) + self.rate.to_bytes(4, "little"))
-        self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params)
+        self.state = self.tmp.name
+        Verify.bind(self)
+        self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params, state=self.state)
         self.refused = 0
         self.grants = 0
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def live(self, tops):
+    def live(self, tops, private=False):
         seq = iter(tops)
         pilots = []
 
         def fake_run(cmd, *a, **k):
+            for key in ("PIPEWIRE_NODE", "PIPEWIRE_PROPS", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"):
+                self.assertEqual(cmd[cmd.index(key) - 1], "-u")
             if "pw-top" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, next(seq), "")
+                top = next(seq)
+                # The real batch command emits two refreshes. A tuple can
+                # model a truncated run or different snapshots.
+                output = "".join(top) if isinstance(top, tuple) else (top or "") * 2
+                return subprocess.CompletedProcess(cmd, 1 if top is None else 0, output, "")
             if "pw-cat" in cmd:
                 pilots.append((cmd, k["input"]))
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
             raise AssertionError(cmd)
 
-        with mock.patch.object(sgsc, "CONF", self.conf), mock.patch.object(sgsc.subprocess, "run", fake_run), \
+        with mock.patch.object(sgsc, "LIVE_GRAPH", sgsc.LIVE_GRAPH if private else self.tmp.name), \
+                mock.patch.object(sgsc, "CONF", self.conf), mock.patch.object(sgsc.subprocess, "run", fake_run), \
                 mock.patch.object(sgsc, "refused_starts", lambda: self.refused), \
                 mock.patch.object(sgsc, "grants", lambda: self.grants), \
                 mock.patch.object(sgsc.time, "sleep", lambda s: None), \
                 mock.patch.object(sgsc.os.path, "exists", lambda p: True):
             try:
                 return sgsc.verify_graph(self.args), pilots
-            except sgsc.wiring.Refused as e:
+            except (sgsc.wiring.Refused, sgsc.Cannot) as e:
                 return e, pilots
+
+    def test_private_graph_never_contacts_a_matching_session(self):
+        result, pilots = self.live([], private=True)
+        self.assertIn("private graph: no live pilot", result)
+        self.assertIs(self.args.live_pilot_verified, False)
+        self.assertEqual(pilots, [])
 
     def test_clean(self):
         r, pilots = self.live([self.top(0, 0), self.top(0, 0), self.top(0, 0)])
         self.assertIn("no xrun", r)
+        self.assertIs(self.args.live_pilot_verified, True)
         # one pilot wakes the path, then the counted ones
         self.assertEqual(len(pilots), sgsc.PILOT_STARTS + 1)
         # silent: every pilot sample is zero
         for cmd, payload in pilots:
+            self.assertEqual(cmd[cmd.index("--target") + 1], "sgv2.voicing.j414")
+            props = json.loads(cmd[cmd.index("-P") + 1])
+            for key in ("node.dont-fallback", "node.dont-reconnect", "node.dont-move"):
+                self.assertIs(props[key], True)
             self.assertEqual(cmd[cmd.index("--rate") + 1], str(self.rate))
             self.assertEqual(len(payload), int(self.rate * sgsc.PILOT_S) * 2 * 4)
             self.assertFalse(any(payload))
+
+    def test_cannot_read_counters(self):
+        clean = self.top(0, 0)
+        for index, count in enumerate((0, 1, sgsc.PILOT_STARTS + 1)):
+            for unreadable in (None, "", (clean,)):
+                with self.subTest(index=index, unreadable=unreadable):
+                    tops = [clean] * 3
+                    tops[index] = unreadable
+                    result, pilots = self.live(tops)
+                    self.assertIsInstance(result, sgsc.Cannot)
+                    self.assertEqual(len(pilots), count)
+
+    def test_missing_zero_counters_never_count_as_zero(self):
+        clean = self.top(0, 0)
+        header = clean.splitlines(keepends=True)[0]
+        for index, count in ((1, 1), (2, sgsc.PILOT_STARTS + 1)):
+            for missing in (header, clean.replace("sgv2.speaker.j414", "other"),
+                            clean.replace("sgv2.sense.j414", "other"), self.top(0, "?"),
+                            self.top(0, 0, missing=(self.stages[1],))):
+                with self.subTest(index=index, missing=missing):
+                    tops = [clean] * 3
+                    # pw-top -n 2 can still contain the lost node in its first refresh.
+                    tops[index] = (clean, missing)
+                    result, pilots = self.live(tops)
+                    self.assertIsInstance(result, sgsc.wiring.Refused)
+                    self.assertEqual(len(pilots), count)
+
+    def test_same_name_different_node_or_duplicate_counter_is_refused(self):
+        clean = self.top(0, 0)
+        for changed in (clean.replace("R   61", "R   79"), clean + clean.splitlines()[2] + "\n",
+                        clean.replace("R   61", "E   61"), clean.replace("R   61", "R   60")):
+            with self.subTest(changed=changed):
+                result, _ = self.live([clean, clean, changed])
+                self.assertIsInstance(result, sgsc.wiring.Refused)
+
+    def test_lost_voicing_target_in_config_cannot_start_a_pilot(self):
+        graph = os.path.join(self.tmp.name, "pipewire", "sgv2-j414.conf")
+        with open(graph) as f:
+            lines = [line for line in f if '"sgv2.voicing.j414"' not in line]
+        with open(graph, "w") as f:
+            f.writelines(lines)
+        result, pilots = self.live([self.top(0, 0)])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(pilots, [])
+
+    def test_counter_reset_during_wake_is_not_a_clean_start(self):
+        self.grants = 1
+        result, pilots = self.live([self.top(1, 1), self.top(0, 0)])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(len(pilots), 1)
+
+    def test_partial_graph_before_wake_is_not_an_absent_graph(self):
+        clean = self.top(0, 0)
+        result, pilots = self.live([clean.replace("sgv2.speaker.j414", "other")])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(pilots, [])
+        header = clean.splitlines(keepends=True)[0]
+        legacy = next(line for line in clean.splitlines() if "RawSpeakers" in line)
+        for absent in (header, header + legacy + "\n"):
+            result, pilots = self.live([absent])
+            self.assertIn("no live pilot", result)
+            self.assertIs(self.args.live_pilot_verified, False)
+            self.assertEqual(pilots, [])
+
+    def test_speaker_without_sense_in_generated_graph(self):
+        graph = os.path.join(self.tmp.name, "pipewire", "sgv2-j414.conf")
+        with open(graph) as f:
+            lines = [line for line in f if "sgv2.sense." not in line]
+        with open(graph, "w") as f:
+            f.writelines(lines)
+        missing = self.top(0, 0).replace("sgv2.sense.j414", "other")
+        result, pilots = self.live([missing] * 3)
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertEqual(pilots, [])
+        # A no-sense plugin is valid even with physical sense wiring.
+        Verify.bind(self, amps=4, wired=8, sense=0)
+        result, pilots = self.live([missing] * 3)
+        self.assertIn("no xrun on sgv2.speaker.j414", result)
+        self.assertEqual(len(pilots), sgsc.PILOT_STARTS + 1)
+
+    def test_mismatched_or_impossible_graph_description_prevents_pilot(self):
+        for overrides in (dict(key="j715"), dict(sense=0), dict(wired=8)):
+            with self.subTest(overrides=overrides):
+                Verify.bind(self, **overrides)
+                result, pilots = self.live([])
+                self.assertIsInstance(result, sgsc.wiring.Refused)
+                self.assertEqual(pilots, [])
 
     def test_zero_parameter_rate_is_refused_before_any_pilot(self):
         with open(self.params, "r+b") as f:
