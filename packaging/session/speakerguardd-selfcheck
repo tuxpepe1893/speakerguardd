@@ -43,7 +43,9 @@ with the graph when it passed.
 
 A board without V/I sense has no switch test (its check is static) and is
 never deferred. Runs take an exclusive lock (selfcheck.lock in the state
-directory), so the two units never overlap.
+directory). A second, machine-wide lock excludes checks with private state.
+An interrupted or failed active check leaves its session hold in place for
+review. A later invocation cannot adopt or clear that marker.
 
 1. **Derive** the wiring (wiring.py) from the device tree and the tuning's
    graph (`aurora-speaker-tuning dump --json` on the same source the
@@ -116,6 +118,7 @@ speakers stay at the kernel's own limit; reason on stderr), 2 cannot run
 "detail"}]}.
 """
 import argparse
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -125,6 +128,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -175,8 +179,17 @@ IDLE_RMS_MAX = 2048
 # ALSA control ioctls (include/uapi/sound/asound.h, 64-bit)
 _ID_FMT = "IiII44sI"
 _ID_SIZE = 64
+_INFO_SIZE = 272
 _VAL_SIZE = 1224
 _IFACE_MIXER = 2
+_ENUMERATED = 3
+# The supervisor enumerates at most this many mux labels in kernel.rs.
+# Reject a longer list so an unseen duplicate cannot make the route ambiguous.
+_MAX_MUX_ITEMS = 16
+_ACCESS_LOCK = 1 << 9
+_ACCESS_OWNER = 1 << 10
+_ELEM_INFO = (3 << 30) | (_INFO_SIZE << 16) | (0x55 << 8) | 0x11
+_ELEM_READ = (3 << 30) | (_VAL_SIZE << 16) | (0x55 << 8) | 0x12
 _ELEM_WRITE = (3 << 30) | (_VAL_SIZE << 16) | (0x55 << 8) | 0x13
 _ELEM_LOCK = (1 << 30) | (_ID_SIZE << 16) | (0x55 << 8) | 0x14
 
@@ -286,6 +299,7 @@ class Control:
 
     def __init__(self, idx, switch=False):
         lease_interface(idx, switch)
+        self.renewal = None
         self.fd = os.open(f"/dev/snd/controlC{idx}", os.O_RDWR | os.O_CLOEXEC)
         try:
             fcntl.ioctl(self.fd, _ELEM_LOCK, self._id("Speaker Protection"))
@@ -309,23 +323,76 @@ class Control:
         struct.pack_into("q", buf, 72, v)
         fcntl.ioctl(self.fd, _ELEM_WRITE, buf)
 
-    def hold(self, name):
+    def hold(self, name, *, optional=False):
         """Lock `name` on this file until it closes: no other file can write
-        it, and this file's own writes still go through."""
+        it, and this file's own writes still go through. Only ENOENT
+        indicates an absent optional control."""
         try:
             fcntl.ioctl(self.fd, _ELEM_LOCK, self._id(name))
+            return True
         except OSError as e:
+            if optional and e.errno == errno.ENOENT:
+                return False
             if e.errno == errno.EBUSY:
                 raise wiring.Refused(f"{name!r} is locked by another file")
             raise wiring.Refused(f"locking {name!r}: {e}")
 
+    def read(self, name, fmt):
+        buf = bytearray(_VAL_SIZE)
+        buf[:_ID_SIZE] = self._id(name)
+        fcntl.ioctl(self.fd, _ELEM_READ, buf)
+        return struct.unpack_from(fmt, buf, 72)[0]
+
+    def mux_route(self, name):
+        """Read the selected and Secondary indices on the locked file.
+
+        Use the same 64-bit ALSA layout as sgv2-supervisor/src/kernel.rs.
+        Never look up a possibly re-enumerated card through a second open.
+        """
+        labels = []
+        total = None
+        while True:
+            info = bytearray(_INFO_SIZE)
+            info[:_ID_SIZE] = self._id(name)
+            # snd_ctl_elem_info.value.enumerated.{items,item,name}
+            struct.pack_into("I", info, 84, len(labels))
+            fcntl.ioctl(self.fd, _ELEM_INFO, info)
+            kind, access, count, _, items, item, raw = struct.unpack_from("6I64s", info, _ID_SIZE)
+            required = _ACCESS_OWNER | _ACCESS_LOCK
+            if (kind != _ENUMERATED or count != 1 or access & required != required
+                    or item != len(labels) or not 1 <= items <= _MAX_MUX_ITEMS or (total is not None and items != total)):
+                raise wiring.Refused(f"invalid or unowned {name!r}")
+            total = items
+            label = raw.split(b"\0", 1)[0]
+            if not label or label in labels or b"\0" not in raw:
+                raise wiring.Refused(f"ambiguous {name!r} items")
+            labels.append(label)
+            if len(labels) == total:
+                break
+        value = self.read(name, "I")
+        if value >= total or b"Secondary" not in labels:
+            raise wiring.Refused(f"invalid {name!r} route or missing Secondary")
+        return value, labels.index(b"Secondary")
+
+    def set_route(self, name, item):
+        self.write(item, name=name)
+        if self.read(name, "I") != item:
+            raise wiring.Refused(f"{name!r} did not retain route {item}")
+
+    def require_released(self):
+        if self.renewal is not None and self.renewal.is_alive():
+            raise wiring.Refused("the grant renewal thread did not stop")
+        if self.read("Speaker Protection", "q") != 0:
+            raise wiring.Refused("Speaker Protection is still granted")
+
     def close(self):
-        # closing the owner's file withdraws any grant at once
+        # Closing the owner's file withdraws any grant even if release fails.
         try:
             self.write(0)
-        except OSError:
-            pass
-        os.close(self.fd)
+            self.require_released()
+        finally:
+            fd, self.fd = self.fd, -1
+            os.close(fd)
 
 
 def lease_interface(card, switch=False):
@@ -364,6 +431,7 @@ class Lease(threading.Thread):
         super().__init__(daemon=True)
         self.ctl, self.stop_ev, self.lapsed, self.err = ctl, threading.Event(), False, None
         self.granted = threading.Event()
+        ctl.renewal = self
 
     def run(self):
         try:
@@ -378,12 +446,20 @@ class Lease(threading.Thread):
             except OSError as e:
                 if e.errno == errno.ETIMEDOUT:
                     self.lapsed = True
+                    return
                 elif e.errno == errno.EBUSY and not self.granted.is_set() and not refused:
                     refused = True
                 else:
                     self.err = e
                     return
+            except Exception as e:
+                self.err = e
+                return
             self.stop_ev.wait(TICK_S)
+
+    def require_healthy(self):
+        if self.lapsed or self.err is not None:
+            raise wiring.Refused(f"the self-check's own lease lapsed during the switch test ({self.err or 'ETIMEDOUT'})")
 
     def wait_granted(self, timeout=1.0):
         """True once the kernel granted; False if the lease ended or
@@ -396,8 +472,15 @@ class Lease(threading.Thread):
 
     def end(self):
         self.stop_ev.set()
-        self.join(1.0)
-        self.ctl.write(0)
+        try:
+            self.join(1.0)
+        finally:
+            self.ctl.write(0)
+        if self.is_alive():
+            raise wiring.Refused("the grant renewal thread did not stop")
+        self.ctl.require_released()
+        # A renewal may have failed after the final capture.
+        self.require_healthy()
 
 
 def amixer(card, *args):
@@ -406,8 +489,8 @@ def amixer(card, *args):
 
 def switch_get(card, name):
     r = amixer(card, "cget", f"name={name}")
-    m = re.search(r": values=(\w+)", r.stdout)
-    return m.group(1) if m else None
+    values = re.findall(r"^[ \t]*: values=(.*)$", r.stdout, re.MULTILINE)
+    return values[0] if r.returncode == 0 and values in (["on"], ["off"]) else None
 
 
 def switch_set(ctl, name, v):
@@ -640,8 +723,7 @@ class Streams:
             raise self._lost("sense capture stopped or is not owned by the self-check")
         if not self._ours():
             raise self._lost(f"the zero-sample stream on hw:{self.card},{self.spk} stopped during the switch test")
-        if self.lease.lapsed or self.lease.err:
-            raise wiring.Refused(f"the self-check's own lease lapsed during the switch test ({self.lease.err or 'ETIMEDOUT'})")
+        self.lease.require_healthy()
 
     @staticmethod
     def _stop_process(proc, kill=False):
@@ -699,9 +781,11 @@ class Streams:
             raise wiring.Refused(f"the kernel granted the self-check nothing ({self.lease.err or 'no grant within 1 s'})")
         last = None
         for fmt in [self.fmt] if self.fmt else ["S24_LE", "S32_LE", "S16_LE"]:
+            self.lease.require_healthy()
             self.play = self._play(fmt)
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline and self.play.poll() is None:
+                self.lease.require_healthy()
                 if pcm_state(idx, self.spk, "p") == "RUNNING":
                     break
                 time.sleep(0.01)
@@ -722,6 +806,7 @@ class Streams:
 
     def capture(self):
         """Take a fresh, complete-frame window from the continuous capture."""
+        self.lease.require_healthy()
         time.sleep(SETTLE_S)
         self._health()
         with self.capture_cv:
@@ -873,6 +958,8 @@ def _check_sense_once(ctl, idx, card, devs, w, runs, widths=None):
                     errs.append(
                         f"{a['prefix']} {kind}SENSE off quietened sense channel(s) {quiet}; the map has its {kind} on channel {want}"
                     )
+                if errs:
+                    break
         else:
             # Coded: capture j has every switch whose code holds j off.
             quiet_in = {c: set() for c in range(len(cls))}
@@ -893,6 +980,7 @@ def _check_sense_once(ctl, idx, card, devs, w, runs, widths=None):
                 if unclear:
                     unclear_any = True
                     errs.append(f"coded capture {j} ({label} SENSE off): sense channels {unclear} neither live nor quiet")
+                    break
                 for c, v in enumerate(cls):
                     if v == "quiet":
                         quiet_in[c].add(j)
@@ -1133,6 +1221,58 @@ def set_deferred(path, text=None):
     write_atomic(path, text)
 
 
+@contextlib.contextmanager
+def marker_directory():
+    """Create a searchable runtime directory even under the upgrade tool's 077 umask."""
+    directory = os.path.dirname(MARKER)
+    try:
+        os.mkdir(directory, 0o755)
+    except FileExistsError:
+        created = False
+    else:
+        created = True
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if created:
+            os.fchmod(fd, 0o755)
+        require_runtime_file(fd, directory, stat.S_IFDIR | 0o755)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def require_runtime_file(fd, path, mode):
+    info = os.fstat(fd)
+    if (info.st_uid != os.geteuid() or info.st_mode != mode
+            or (stat.S_ISREG(mode) and info.st_nlink != 1)
+            or not os.path.samestat(info, os.lstat(path))):
+        raise wiring.Refused(f"unsafe or replaced self-check path: {path}")
+
+
+@contextlib.contextmanager
+def machine_lock():
+    # The units may use different state roots. Hold a common lock outside
+    # their RuntimeDirectory, including while considering any cached pass.
+    path = os.path.dirname(MARKER) + ".lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        require_runtime_file(fd, path, stat.S_IFREG | 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise wiring.Refused("another self-check owns the machine lock") from None
+        with marker_directory() as directory:
+            try:
+                os.stat(os.path.basename(MARKER), dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise wiring.Refused("existing self-check marker, review pending recovery")
+        yield
+    finally:
+        os.close(fd)
+
+
 def cmd_run(args):
     """`run`, under an exclusive lock on the state directory: the
     before-login and after-login units never run the check at the same time,
@@ -1141,7 +1281,12 @@ def cmd_run(args):
     fd = os.open(os.path.join(args.state, "selfcheck.lock"), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        return run_locked(args)
+        try:
+            with machine_lock():
+                return run_locked(args)
+        except (OSError, wiring.Refused) as e:
+            log(f"self-check refused: {e}")
+            return 1
     finally:
         os.close(fd)
 
@@ -1223,17 +1368,18 @@ def run_locked(args):
         report["machine"] = desc
         # every capability the description rests on, with its source
         report["caps"] = wiring.caps_report(wiring.probe(hw, (idx, card), w))
-        if args.defer and w["method"] == "derived":
-            if not errs:
-                # No record is written: the previous one stays (stale for
-                # this kernel or blob, so neither the supervisor nor the gate
-                # accepts it), and no graph is generated (provision activate).
-                set_deferred(args.deferred, deferral_text(rec, kernel))
-                log(f"no passing self-check for {hw['board']}, {kernel}, params {rec['params_sha256'][:12]}: the silent switch "
-                    "test runs after login (speakerguardd-switchtest); no speaker graph and no grant until it passes")
-                return 0
-            # The cheap checks failed already: the record fails now, before
-            # login, without the switch test.
+        if errs:
+            # A forced run bypasses the cache only. Never power the card
+            # to test a wiring map or configuration that already failed.
+            pass
+        elif args.defer and w["method"] == "derived":
+            # No record is written: the previous one stays (stale for
+            # this kernel or blob, so neither the supervisor nor the gate
+            # accepts it), and no graph is generated (provision activate).
+            set_deferred(args.deferred, deferral_text(rec, kernel))
+            log(f"no passing self-check for {hw['board']}, {kernel}, params {rec['params_sha256'][:12]}: the silent switch "
+                "test runs after login (speakerguardd-switchtest); no speaker graph and no grant until it passes")
+            return 0
         elif w["method"] in ("derived-static", "derived-nosense"):
             errs += static(w, report)
         elif w["method"] == "derived":
@@ -1242,13 +1388,7 @@ def run_locked(args):
                 # may have grown since the run before login, as sound modules
                 # load on demand) is what activate waits for.
                 set_deferred(args.deferred, deferral_text(rec, kernel))
-            try:
-                errs += active(idx, card, w, report, args)
-            finally:
-                try:
-                    os.unlink(MARKER)
-                except OSError:
-                    pass
+            errs += active(idx, card, w, report, args)
         else:
             # Fail closed: a method no branch proves is never a pass.
             errs.append(f"no check proves a {w['method']!r} wiring")
@@ -1312,56 +1452,75 @@ def static(w, report):
 
 
 def active(idx, card, w, report, args=None):
-    """The hardware half: registers, then the silent switch test."""
+    """Hold the session across the switch, including release and restoration."""
+    directory, name = os.path.split(MARKER)
+    with marker_directory() as dfd:
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                     0o600, dir_fd=dfd)
+        try:
+            text = f"{os.getpid()}\n".encode()
+            if os.write(fd, text) != len(text):
+                raise wiring.Refused("incomplete self-check marker")
+            os.fchmod(fd, 0o644)
+
+            def owned():
+                require_runtime_file(dfd, directory, stat.S_IFDIR | 0o755)
+                require_runtime_file(fd, MARKER, stat.S_IFREG | 0o644)
+                if os.pread(fd, len(text) + 1, 0) != text:
+                    raise wiring.Refused("self-check marker changed")
+
+            owned()
+            errors = _active(idx, card, w, report, args, owned)
+            owned()
+            if not errors:
+                os.unlink(name, dir_fd=dfd)
+            return errors
+        finally:
+            os.close(fd)
+
+
+def _active(idx, card, w, report, args, owned):
     errs = []
     spk, sense = (report["machine"][key] for key in ("speaker_dev", "sense_dev"))
     # The session helper links nothing while the check runs; a speaker sink
     # PipeWire still holds from before closes once its session manager
     # suspends it (5 s idle by default).
     pcms = ((spk, "p"), (sense, "c")) if w["sense"] else ((spk, "p"),)
-    os.makedirs(os.path.dirname(MARKER), exist_ok=True)
-    write_atomic(MARKER, f"{os.getpid()}\n")
     deadline = time.monotonic() + PCM_WAIT_S
     while any(pcm_state(idx, dev, d) != "closed" for dev, d in pcms):
         if time.monotonic() > deadline:
             busy = [f"pcm{dev}{d}" for dev, d in pcms if pcm_state(idx, dev, d) != "closed"]
             raise wiring.Refused(f"{', '.join(busy)} stayed in use for {PCM_WAIT_S} s; the self-check needs it to itself")
         time.sleep(0.2)
+    owned()
     reg_errs, regs = check_registers(w)
-    errs += reg_errs
     report["registers"] = regs
+    if reg_errs:
+        return reg_errs
     mux = "Speaker Playback Mux"
     old_mux = None
-    ctl = None
+    owned()
+    ctl = Control(idx, switch=getattr(args, "switch_interface", False))
     try:
-        ctl = Control(idx, switch=getattr(args, "switch_interface", False))
-        r = amixer(card, "cget", f"name={mux}")
-        if r.returncode == 0:
-            m = re.search(r": values=(\d+)", r.stdout)
-            old_mux = m.group(1) if m else None
-            item = re.search(r"; Item #(\d+) 'Secondary'", r.stdout)
-            if not item:
-                raise wiring.Refused(f"{mux!r} has no 'Secondary' item")
-            # Locked and routed on the owner's file: a re-route by another
-            # file would refuse the next grant (the kernel cannot tell it
-            # from one between a route check and a grant), and none can
-            # land during the test. Closing the file unlocks it.
-            ctl.hold(mux)
-            try:
-                ctl.write(int(item.group(1)), name=mux)
-            except OSError as e:
-                raise wiring.Refused(f"routing {mux!r} to Secondary: {e}")
+        if ctl.hold(mux, optional=True):
+            old_mux, secondary = ctl.mux_route(mux)
+            ctl.set_route(mux, secondary)
         runs = {}
         report["runs"] = runs
+        owned()
         sense_errs, fmt = check_sense(ctl, idx, card, (spk, sense), w, runs, pcm_widths(report.get("machine")))
         errs += sense_errs
         report["speaker_format"] = fmt
         errs += format_errors(report.get("machine"), fmt)
     finally:
-        if ctl is not None:
+        # The original route stays locked until release and restoration
+        # are confirmed. A failed restore must still close the owner.
+        try:
+            if old_mux is not None:
+                ctl.require_released()
+                ctl.set_route(mux, old_mux)
+        finally:
             ctl.close()
-        if old_mux is not None:
-            amixer(card, "-q", "cset", f"name={mux}", old_mux)
     return errs
 
 
@@ -1503,6 +1662,7 @@ def cmd_mic(args):
 
 EXIT_PASS, EXIT_REFUSED, EXIT_CANNOT, EXIT_ERROR = 0, 1, 2, 3
 CONF = "/etc/speakerguardd/speakerguardd.conf"
+LIVE_GRAPH = "/run/speakerguardd-graph"
 ATTESTATIONS = (os.path.join(HERE, "parity.json"), "/usr/share/speakerguardd/parity.json")
 QUANTUM = 512
 PILOT_STARTS = 5
@@ -1578,6 +1738,43 @@ def find_attestations(path=None):
     return None
 
 
+def _voicing_object(pairs):
+    # Never let a second result overwrite a refusal in the same JSON object.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise RuntimeError("voicing-check repeated a JSON field")
+    return obj
+
+
+def _voicing_pass(out):
+    """Require all the evidence produced by voicing::parity::run."""
+    if set(out) != {"result", "key", "law", "aid", "speaker_id", "steps"} or out["result"] != "pass":
+        raise RuntimeError("voicing-check returned an unexpected report")
+    for field in ("key", "law"):
+        if not isinstance(out[field], str) or not re.fullmatch(r"[0-9a-f]{64}", out[field]):
+            raise RuntimeError(f"voicing-check returned an invalid {field}")
+    aid, speaker = out["aid"], out["speaker_id"]
+    if (type(aid) is not int or not 0 < aid <= 0xffffffff
+            or speaker is not None and (type(speaker) is not int or not 0 <= speaker <= 0xffffffff)):
+        raise RuntimeError("voicing-check returned an invalid tuning identity")
+    required = dict.fromkeys(("compiler-gaps", "finite", "silence", "limiter-ceiling",
+                              "deterministic", "macos-parity"), "pass")
+    # The tool reports other block sizes for information. The graph step
+    # independently requires the same locked 512-frame quantum as the gate.
+    required["block-size"] = "info"
+    details = {}
+    for step in out["steps"]:
+        if (set(step) != {"name", "result", "detail"} or not isinstance(step["name"], str)
+                or step["name"] not in required or step["name"] in details
+                or step["result"] != required[step["name"]]
+                or not isinstance(step["detail"], str) or not step["detail"].strip()):
+            raise RuntimeError("voicing-check returned an unexpected or duplicate step")
+        details[step["name"]] = step["detail"]
+    if details.keys() != required.keys():
+        raise RuntimeError("voicing-check did not report all render and parity checks")
+    return details["macos-parity"]
+
+
 def verify_voicing(args):
     """Step 2: `aurora-speaker-tuning voicing-check` on this Mac's tuning."""
     src = args.tuning or (read_conf(getattr(args, "conf", None)).get("SGV2_TUNING", "").split() if not args.tuning else [])
@@ -1588,17 +1785,29 @@ def verify_voicing(args):
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(f"{args.tuning_cli} voicing-check: {e}")
     try:
-        out = json.loads(r.stdout)
+        out = json.loads(r.stdout, object_pairs_hook=_voicing_object)
     except ValueError:
         # an older reader without voicing-check (usage, exit 2) or a crash
         raise RuntimeError(f"{args.tuning_cli} voicing-check gave no result (exit {r.returncode}): {r.stderr.strip()[-300:]}")
-    failed = [st for st in out.get("steps", []) if st.get("result") == "refused"]
-    if r.returncode == 0 and out.get("result") == "pass" and not failed:
-        parity = next((st["detail"] for st in out["steps"] if st["name"] == "macos-parity"), "")
-        return out, f"tuning {str(out.get('key'))[:12]} (AID{out.get('aid')}): {parity}"
-    if r.returncode == 1 or failed:
-        raise wiring.Refused("; ".join(f"{st['name']}: {st['detail']}" for st in failed) or "voicing-check refused")
-    raise RuntimeError(f"voicing-check exit {r.returncode}: {r.stderr.strip()[-300:]}")
+    if (not isinstance(out, dict) or not isinstance(out.get("steps"), list)
+            or not all(isinstance(st, dict) for st in out["steps"])):
+        raise RuntimeError("voicing-check returned malformed steps")
+    # A legitimate refusal may stop before all checks or lack a tuning key.
+    failed = [st for st in out["steps"] if st.get("result") == "refused"]
+    if r.returncode == 1 or out.get("result") == "refused" or failed:
+        reasons = [f"{st['name']}: {st['detail']}" for st in failed
+                   if isinstance(st.get("name"), str) and isinstance(st.get("detail"), str)]
+        raise wiring.Refused("; ".join(reasons) or "voicing-check refused")
+    if r.returncode:
+        raise RuntimeError(f"voicing-check exit {r.returncode}: {r.stderr.strip()[-300:]}")
+    parity = _voicing_pass(out)
+    with open(os.path.join(args.state, "selfcheck.json")) as f:
+        report = json.load(f)
+    # The hardware check's tuning dump records the acoustic ID as AID<n>.
+    # The assembly ID can be unknown and is not in the wiring map.
+    if report.get("wiring", {}).get("aid") != f"AID{out['aid']}":
+        raise wiring.Refused("voicing-check tuning identity differs from the hardware self-check")
+    return out, f"tuning {out['key'][:12]} (AID{out['aid']}): {parity}"
 
 
 def _runuser_prefix(uid, name):
@@ -1614,31 +1823,44 @@ def _runuser_prefix(uid, name):
     return [runuser, "-u", name, "--"]
 
 
+def seat_command(uid, cmd):
+    """Read and target the same seat server, even after runuser sets PAM's environment."""
+    import pwd as _pwd
+    pre = _runuser_prefix(uid, _pwd.getpwuid(uid).pw_name)
+    return pre + ["env", "-u", "PIPEWIRE_NODE", "-u", "PIPEWIRE_PROPS", "-u", "PIPEWIRE_REMOTE",
+                  "-u", "PIPEWIRE_RUNTIME_DIR", f"XDG_RUNTIME_DIR=/run/user/{uid}"] + cmd
+
+
 def as_user(uid, cmd, timeout=20, **kw):
     """`cmd` as the seat user, against that user's PipeWire."""
-    import pwd as _pwd
-    name = _pwd.getpwuid(uid).pw_name
-    env = ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
-    pre = _runuser_prefix(uid, name)
-    return subprocess.run(pre + env + cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(seat_command(uid, cmd), capture_output=True, text=True, timeout=timeout, **kw)
 
 
 def pw_errors(uid, nodes):
-    """xrun counts (pw-top's ERR column) of the named nodes, or None when
-    pw-top cannot read the graph."""
+    """Map each observed name to its PipeWire ID and xrun count."""
     r = as_user(uid, ["pw-top", "-b", "-n", "2"], timeout=15)
     if r.returncode:
-        return None
-    errs = {}
+        raise Cannot("pw-top could not read the speaker graph")
+    # Each batch refresh has its own header. A node in the first refresh
+    # may already be gone by the second; never merge the two snapshots.
+    refreshes = 0
+    rows = []
     for line in r.stdout.splitlines():
         f = line.split()
-        # S ID QUANT RATE WAIT BUSY W/Q B/Q ERR [FORMAT] NAME (a follower's
-        # name is prefixed with ' + ')
-        if len(f) >= 10 and f[-1] in nodes:
-            try:
-                errs[f[-1]] = int(f[8])
-            except ValueError:
-                pass
+        if f[:9] == ["S", "ID", "QUANT", "RATE", "WAIT", "BUSY", "W/Q", "B/Q", "ERR"]:
+            refreshes += 1
+            rows = []
+        elif refreshes and f and f[-1] in nodes:
+            rows.append(f)
+    if refreshes != 2:
+        raise Cannot("pw-top did not return both speaker graph snapshots")
+    errs = {}
+    for f in rows:
+        name = f[-1]
+        if (len(f) < 10 or f[0] == "E" or not f[1].isdecimal() or not f[8].isdecimal()
+                or name in errs or any(node_id == int(f[1]) for node_id, _ in errs.values())):
+            raise wiring.Refused(f"invalid or ambiguous pw-top counter for {name}")
+        errs[name] = (int(f[1]), int(f[8]))
     return errs
 
 
@@ -1669,7 +1891,7 @@ def grants():
         return 0
 
 
-def generated_graph(m, graph="/run/speakerguardd-graph"):
+def generated_graph(m, graph=LIVE_GRAPH):
     """The generated graph's locked quantum and expected node names."""
     for d, _, files in os.walk(graph):
         for f in files:
@@ -1685,6 +1907,7 @@ def generated_graph(m, graph="/run/speakerguardd-graph"):
 
 def verify_graph(args):
     """Step 3: the quantum the gate measured, and no xrun at stream start."""
+    args.live_pilot_verified = False
     conf = read_conf(getattr(args, "conf", None))
     m = conf.get("SGV2_MACHINE")
     if not m:
@@ -1696,20 +1919,58 @@ def verify_graph(args):
         raise wiring.Refused(f"the speaker graph does not lock the {QUANTUM}-frame quantum the parity gate measured (config: {q})")
     import gen
     n = gen.names(m)
-    nodes = {n["speaker"], n["sense"]}
+    # The generated file is under test. It cannot tell us whether it is
+    # missing its own sense stage. The machine describes the plugin inputs,
+    # whereas the physical record may include unused sense wires (ATSP).
+    try:
+        with open(os.path.join(args.state, "selfcheck.json")) as f:
+            report = json.load(f)
+        machine = report["machine"]
+        rec = report["record"]
+        amps, sense = machine["amps"], machine["sense"]
+        bound = read_bind(os.path.join(args.state, "selfcheck.bind"))
+        if (not record_matches(report, bound) or machine["key"] != m or rec["key"] != m
+                or bound.get("key") != m or type(amps) is not int or type(sense) is not int
+                or str(amps) != bound.get("amps") or (sense and str(sense) != bound.get("sense"))
+                or (amps, sense) not in wiring.PLUGINS or wiring.PLUGINS[amps, sense] != machine["plugin"]):
+            raise wiring.Refused("speaker graph machine disagrees with the bound self-check")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise wiring.Refused(f"invalid speaker graph machine description: {e}") from e
+    if bool(sense) != (n["sense"] in expected):
+        raise wiring.Refused("speaker sense stage disagrees with the bound self-check")
+    nodes = {n["speaker"]}
+    if sense:
+        nodes.add(n["sense"])
+    sink = f"sgv2.voicing.{m}"
+    required = nodes | expected | {sink, n["protect"], n["protect_out"]}
+    if required - expected:
+        raise wiring.Refused("incomplete generated speaker graph: " + ", ".join(sorted(required - expected)))
+    # A graph generated under --check's private root was never loaded by
+    # the seat. Identically named live nodes can use unrelated parameters.
+    if args.graph_dir != LIVE_GRAPH:
+        return f"{QUANTUM}-frame quantum locked (config); private graph: no live pilot"
     try:
         uid = int(conf.get("SGV2_UID", ""))
     except ValueError:
         return f"{QUANTUM}-frame quantum locked (config); no seat user: no live pilot"
     if not os.path.exists(f"/run/user/{uid}/pipewire-0"):
         return f"{QUANTUM}-frame quantum locked (config); no session PipeWire: no live pilot"
-    before = pw_errors(uid, nodes | expected)
-    if not before or n["speaker"] not in before:
+    initial = pw_errors(uid, required)
+    # The distribution's legacy graph also uses the RawSpeakers name.
+    if initial.keys() <= {n["protect"]}:
         return f"{QUANTUM}-frame quantum locked (config); the v2 graph is not running: no live pilot"
-    missing = expected - before.keys()
-    if missing:
-        raise wiring.Refused("the speaker graph did not load its configured nodes: " + ", ".join(sorted(missing)))
-    before = {k: v for k, v in before.items() if k in nodes}
+
+    def counters(snapshot):
+        # A zero delta is evidence only for the same, complete graph.
+        missing = required - snapshot.keys()
+        if missing:
+            raise wiring.Refused("missing speaker graph nodes: " + ", ".join(sorted(missing)))
+        changed = [k for k in required if snapshot[k][0] != initial[k][0]]
+        if changed:
+            raise wiring.Refused("speaker graph nodes changed: " + ", ".join(sorted(changed)))
+        return {k: snapshot[k][1] for k in nodes}
+
+    before = counters(initial)
     # xruns since the graph started (PipeWire counts every one; pw-top's ERR).
     # A start the kernel refused before the grant (it logs how many) counts
     # once on the speaker node and plays nothing: those are not xruns. Each
@@ -1721,7 +1982,6 @@ def verify_graph(args):
     if started:
         raise wiring.Refused("the speaker graph has xrun since it started: "
                              + ", ".join(f"{k} {v} beyond one per start" for k, v in sorted(started.items())))
-    sink = f"sgv2.voicing.{m}"
     # Provisioning checks this rate against the tuning used to generate
     # the graph and to open the hardware PCMs.
     rate = blob_rate(args.params)
@@ -1733,28 +1993,30 @@ def verify_graph(args):
     # starts follow it while the amps stay up
     _pilot(uid, sink, rate, zeros)
     time.sleep(0.3)
-    before = pw_errors(uid, nodes) or before
+    awake = counters(pw_errors(uid, required))
+    if any(awake[k] < before[k] for k in nodes):
+        raise wiring.Refused("speaker graph counters reset during wake")
     for _ in range(PILOT_STARTS):
         _pilot(uid, sink, rate, zeros)
         time.sleep(0.3)
     time.sleep(0.5)
-    after = pw_errors(uid, nodes) or {}
-    grew = {k: after.get(k, 0) - before.get(k, 0) for k in nodes if k in before}
+    after = counters(pw_errors(uid, required))
+    grew = {k: after[k] - awake[k] for k in nodes}
     bad = {k: v for k, v in grew.items() if v != 0}
     if bad:
         raise wiring.Refused("the speaker graph xruns when a stream starts: "
                              + ", ".join(f"{k} +{v}" for k, v in sorted(bad.items()))
                              + f" over {PILOT_STARTS} silent pilot starts")
+    args.live_pilot_verified = True
     return f"{QUANTUM}-frame quantum locked; {PILOT_STARTS} silent pilot starts, no xrun on {', '.join(sorted(grew))}"
 
 
 def _pilot(uid, sink, rate, zeros):
     """One zero-sample stream into the voicing input: start, play, stop."""
-    import pwd as _pwd
-    name = _pwd.getpwuid(uid).pw_name
-    pre = _runuser_prefix(uid, name)
-    cmd = pre + ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "pw-cat", "--playback", "--raw", "--target", sink,
-                 "--rate", str(rate), "--channels", str(PILOT_CHANNELS), "--format", "f32", "-"]
+    # A disappearing target must fail the check, never wake a fallback sink.
+    props = {"node.dont-fallback": True, "node.dont-reconnect": True, "node.dont-move": True}
+    cmd = seat_command(uid, ["pw-cat", "--playback", "--raw", "--target", sink, "-P", json.dumps(props),
+                             "--rate", str(rate), "--channels", str(PILOT_CHANNELS), "--format", "f32", "-"])
     p = subprocess.run(cmd, input=zeros, capture_output=True, timeout=15)
     if p.returncode:
         raise Cannot(f"the silent pilot stream did not run: {p.stderr.decode(errors='replace').strip()[-200:]}")
@@ -1783,6 +2045,8 @@ def cmd_verify(args):
                 break
             if name == "hardware":
                 out["wiring_hash"] = res[0].get("wiring", "-")
+            if name == "graph":
+                out["graph_scope"] = "live-pilot" if args.live_pilot_verified else "configuration-only"
             detail = res[1] if isinstance(res, tuple) else res
             out["steps"].append({"name": name, "result": "pass", "detail": detail})
         else:
@@ -1828,7 +2092,8 @@ def main():
     ap.add_argument("--wireplumber-dir")
     ap.add_argument("--json", help="verify: write the result here")
     ap.add_argument("--attestations", help="verify: the macOS parity attestations (default: the packaged parity.json)")
-    ap.add_argument("--graph-dir", default="/run/speakerguardd-graph", help="verify: the generated graph")
+    ap.add_argument("--graph-dir", default=LIVE_GRAPH,
+                    help="verify: generated graph directory (private graphs skip the live pilot)")
     ap.add_argument("--conf", default=None,
                     help="verify: the units' environment file (default /etc/speakerguardd/speakerguardd.conf; "
                          "aurora-speaker-upgrade --check passes its private root's)")

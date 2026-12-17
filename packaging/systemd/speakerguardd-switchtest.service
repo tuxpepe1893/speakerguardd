@@ -36,6 +36,9 @@ ExecStopPost=/usr/libexec/speakerguardd/speakerguardd-selfcheck pending --clear
 StateDirectory=speakerguardd
 StateDirectoryMode=0755
 RuntimeDirectory=speakerguardd-selfcheck
+RuntimeDirectoryMode=0755
+# Keep another check's active marker and any pending recovery across stops.
+RuntimeDirectoryPreserve=yes
 TimeoutStartSec=120
 
 [Install]

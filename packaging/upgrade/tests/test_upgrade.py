@@ -276,9 +276,8 @@ class DualKernelRun(unittest.TestCase):
         self.assertEqual(names.count("session_start"), 1)
 
     def test_refusal_leaves_the_speakers_at_the_floor(self):
-        """A refused switch stops v2 and brings the session back on the
-        distribution's graph; it never writes the volume lock back and never
-        starts an older daemon."""
+        """A refusal before supervisor startup does not touch a supervisor
+        it did not start. The verified rollback restores only the session."""
         calls, rc, iface = self.dual_run(verify_rc=1)
         self.assertEqual(rc, "refused")
         self.assertIsNone(iface)
@@ -286,7 +285,7 @@ class DualKernelRun(unittest.TestCase):
         i = names.index
         last = len(names) - 1 - names[::-1].index("session_start")
         self.assertLess(i("session_stop"), i("iface"))
-        self.assertLess(calls.index(("systemctl", "stop", "speakerguardd-v2.service")), last)
+        self.assertNotIn(("systemctl", "stop", "speakerguardd-v2.service"), calls)
         self.assertLess(names.index("speakerguardd-provision deactivate"), last)
         self.assertNotIn(("iface", "Speaker Volume Unlock"), calls)
         self.assertNotIn(("systemctl", "restart", "speakerguardd-v2.service"), calls)
@@ -304,7 +303,9 @@ class DualKernelRun(unittest.TestCase):
         names = self.names(calls)
         self.assertNotIn(("iface", "Speaker Protection"), calls)
         self.assertNotIn("speakerguardd-selfcheck run", names)
-        self.assertIn("session_start", names)
+        self.assertNotIn("session_start", names)
+        self.assertNotIn("speakerguardd-provision deactivate", names)
+        self.assertEqual(names.count("session_stop"), 1)
         self.assert_no_older_start(calls)
 
     def test_session_stop_timeout_is_a_refusal(self):
@@ -328,7 +329,9 @@ class DualKernelRun(unittest.TestCase):
     def names(self, calls):
         return [c[0] if c[0] != "run" else os.path.basename(c[1][0]) + " " + c[1][1] for c in calls]
 
-    def dual_run(self, verify_rc=0, session_stop_ok=True):
+    def dual_run(self, verify_rc=0, session_stop_ok=True, *, owner="inactive", card_change=None,
+                 bad_read=None, help_text="run verify --switch-interface --json deactivate", report="live-pilot",
+                 session_started=True):
         import tempfile, types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
@@ -337,6 +340,9 @@ class DualKernelRun(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             store = os.path.join(d, "store")
             conf = os.path.join(d, "speakerguardd.conf")
+            params = os.path.join(d, "params.bin")
+            with open(params, "wb") as f:
+                f.write(b"synthetic")
             with open(conf, "w") as f:
                 f.write("SGV2_TUNING=--bundle /b\n")
 
@@ -351,33 +357,64 @@ class DualKernelRun(unittest.TestCase):
 
             def run(argv, **kw):
                 if argv[-1] == "--help":
-                    return types.SimpleNamespace(returncode=0, stdout="run verify --switch-interface deactivate", stderr="")
+                    return types.SimpleNamespace(returncode=0, stdout=help_text, stderr="")
                 calls.append(("run", tuple(argv)))
                 code = verify_rc if argv[1:2] == ["verify"] else 0
+                if argv[1:2] == ["verify"] and not code:
+                    path = argv[argv.index("--json") + 1]
+                    data = dict(result="pass", board="j316s", kernel=os.uname().release,
+                                params_sha256=hashlib.sha256(b"synthetic").hexdigest(),
+                                graph_scope="live-pilot",
+                                steps=[dict(name=k, result="pass") for k in ("kernel", "hardware", "voicing", "graph")])
+                    if report == "missing":
+                        # A pass left behind in the shared scratch directory must not count.
+                        path = os.path.join(d, "s", "selfcheck.json")
+                    elif report == "changed":
+                        with open(params, "wb") as f:
+                            f.write(b"changed")
+                    elif report == "wrong-board":
+                        data["board"] = "j413"
+                    else:
+                        data["graph_scope"] = report
+                    with open(path, "w") as f:
+                        f.write("{" if report == "invalid" else json.dumps(data))
                 return types.SimpleNamespace(returncode=code, stdout="", stderr="")
 
             def stop():
                 calls.append(("session_stop",))
                 if not session_stop_ok:
                     raise up.Refused("the seat user's audio session did not stop")
+            def read_card(number):
+                calls.append(("read_card", number))
+                return "changed" if self.names(calls).count("read_card") == card_change else "AppleJ316"
+
+            def read_iface(number):
+                calls.append(("read_iface", number))
+                if self.names(calls).count("read_iface") == bad_read:
+                    return None
+                return up.IF_V2 if "iface" in self.names(calls) else up.IF_UNLOCK
             a = types.SimpleNamespace(store=store, adt=None, no_switch=False, force=False, scratch=os.path.join(d, "s"))
             with contextlib.ExitStack() as es:
                 es.enter_context(mock.patch.object(up.collect, "Identity", Ident))
                 es.enter_context(mock.patch.object(up, "interface_mode", return_value=("dual", "1")))
-                es.enter_context(mock.patch.object(up, "card_identity", return_value="AppleJ316"))
+                es.enter_context(mock.patch.object(up, "card_identity", read_card))
+                es.enter_context(mock.patch.object(up, "dedicated_speaker_card", return_value=False))
                 es.enter_context(mock.patch.object(up, "acquire", return_value=({}, {"source": "ipsw", "aid": "AID9"})))
                 es.enter_context(mock.patch.object(up, "digest", return_value="dg"))
                 es.enter_context(mock.patch.object(up.Store, "put_bundle", lambda self, b: None))
                 es.enter_context(mock.patch.object(up.Store, "read_bundle", lambda self: None))
                 es.enter_context(mock.patch.object(up, "PROVISION_CONF", os.path.join(d, "provision.conf")))
                 es.enter_context(mock.patch.object(up, "V2_CONF", conf))
+                es.enter_context(mock.patch.object(up, "PARAMS", params))
                 es.enter_context(mock.patch.object(up, "tool", lambda name: "/x/" + name))
                 es.enter_context(mock.patch.object(up, "run", run))
                 es.enter_context(mock.patch.object(up, "older_stop", lambda: calls.append(("older_stop",))))
                 es.enter_context(mock.patch.object(up, "session_stop", stop))
-                es.enter_context(mock.patch.object(up, "session_start", lambda: calls.append(("session_start",))))
+                es.enter_context(mock.patch.object(up, "session_start",
+                                                   lambda: calls.append(("session_start",)) or session_started))
                 es.enter_context(mock.patch.object(up, "interface_set", lambda card, v: calls.append(("iface", v))))
-                es.enter_context(mock.patch.object(up, "systemctl", lambda *x: calls.append(("systemctl",) + x) or types.SimpleNamespace(returncode=0, stdout="", stderr="")))
+                es.enter_context(mock.patch.object(up, "interface_get", read_iface))
+                es.enter_context(mock.patch.object(up, "systemctl", lambda *x: calls.append(("systemctl",) + x) or types.SimpleNamespace(returncode=0, stdout=owner, stderr="")))
                 es.enter_context(mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"))
                 es.enter_context(mock.patch.object(up, "say", lambda m: None))
                 es.enter_context(mock.patch.object(up, "wait_v2_granted", return_value=True))
@@ -385,8 +422,73 @@ class DualKernelRun(unittest.TestCase):
                     rc = "ok" if up.cmd_run(a) == up.EXIT_OK else "other"
                 except up.Refused:
                     rc = "refused"
+                except up.Retry:
+                    rc = "retry"
                 iface = up.read_text(os.path.join(store, "interface"))
         return calls, rc, iface
+
+    def test_switch_never_pilots_after_unconfirmed_session_restart(self):
+        for status in (False, None):
+            calls, rc, iface = self.dual_run(session_started=status)
+            self.assertEqual((rc, iface), ("refused", None))
+            self.assertNotIn("speakerguardd-selfcheck verify", self.names(calls))
+            self.assertIn("speakerguardd-provision deactivate", self.names(calls))
+            self.assert_no_older_start(calls)
+
+    def test_switch_needs_fresh_bound_pilot_even_on_exit_zero(self):
+        for report in ("configuration-only", "missing", "wrong-board", "invalid", "changed"):
+            with self.subTest(report=report):
+                calls, rc, iface = self.dual_run(report=report)
+                self.assertEqual((rc, iface), ("refused", None))
+                self.assertIn("speakerguardd-provision deactivate", self.names(calls))
+                self.assertNotIn(("systemctl", "restart", "speakerguardd-v2.service"), calls)
+                self.assert_no_older_start(calls)
+
+    def test_dual_switch_does_not_disturb_a_running_supervisor(self):
+        for owner in ("active", "activating", ""):
+            calls, rc, iface = self.dual_run(owner=owner)
+            self.assertEqual((rc, iface), ("retry", None))
+            self.assertNotIn("older_stop", self.names(calls))
+            self.assertNotIn("session_stop", self.names(calls))
+            self.assertFalse(any(c[:2] == ("systemctl", "stop") for c in calls))
+
+    def test_recheck_before_write_graph_and_success(self):
+        # Initial discovery, post-acquisition, before write, before test,
+        # before activation, after verification, after supervisor readiness.
+        for changed in range(3, 8):
+            with self.subTest(changed=changed):
+                calls, rc, iface = self.dual_run(card_change=changed)
+                self.assertEqual((rc, iface), ("retry", None))
+                self.assertEqual("iface" in self.names(calls), changed > 3)
+                self.assertEqual("speakerguardd-selfcheck run" in self.names(calls), changed > 4)
+                self.assertEqual("speakerguardd-provision activate" in self.names(calls), changed > 5)
+                self.assert_no_older_start(calls)
+        for read in range(1, 6):
+            with self.subTest(read=read):
+                calls, rc, iface = self.dual_run(bad_read=read)
+                self.assertEqual((rc, iface), ("retry", None))
+                self.assertEqual("iface" in self.names(calls), read > 1)
+                self.assertEqual("speakerguardd-selfcheck run" in self.names(calls), read > 2)
+                self.assertEqual("speakerguardd-provision activate" in self.names(calls), read > 3)
+                self.assert_no_older_start(calls)
+
+    def test_dual_switch_refuses_incompatible_selfcheck(self):
+        for text in ("run check", "run verify", "run --switch-interface", "run verify --switch-interface"):
+            calls, rc, iface = self.dual_run(help_text=text)
+            self.assertEqual((rc, iface), ("refused", None))
+            self.assertNotIn("speakerguardd-selfcheck run", self.names(calls))
+            self.assertNotIn("speakerguardd-provision activate", self.names(calls))
+
+    def test_unknown_session_stop_never_passes(self):
+        import subprocess
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for tool, rc, text in ((None, 0, ""), ("/fake", 1, "session-stop"), ("/fake", 0, "session-stop-other")):
+            with mock.patch.object(up, "tool", return_value=tool), mock.patch.object(up, "run",
+                    return_value=subprocess.CompletedProcess([], rc, text, "")), mock.patch.object(up, "run_v2") as invoke:
+                with self.assertRaises(up.Refused):
+                    up.session_stop()
+                invoke.assert_not_called()
 
     def test_order_before_the_session_hooks(self):
         calls, rc, _ = self.dual_run()
@@ -552,7 +654,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             if existing_notice:
                 up.write_notice("old", notice)
             bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
-            ident = types.SimpleNamespace(unit="u1", acoustic=34, matches_dt=lambda: True)
+            ident = types.SimpleNamespace(unit="u1", board="j-test", acoustic=34, matches_dt=lambda: True)
             a = types.SimpleNamespace(
                 store=store, adt=None, at_boot=at_boot, force=False, no_switch=False,
                 seat_pending=marker, notice=notice, scratch=os.path.join(d, "scratch"),
@@ -570,7 +672,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 rc_i, err_i = seq[min(idx, len(seq) - 1)]
                 return subprocess.CompletedProcess(argv, rc_i, "", err_i)
 
-            def fake_selfcheck(_a, _mode=None):
+            def fake_selfcheck(_a, _mode=None, **kwargs):
                 events.append("selfcheck")
                 if selfcheck_err is not None:
                     raise selfcheck_err
@@ -607,18 +709,21 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 (up, "interface_mode", lambda: (mode, "0")),
                 (up, "playback_proof", lambda aid: [{"evidence": "x", "covers": ["a"]}] if rows else []),
                 (up, "card_identity", lambda c: "AppleJ614"),
+                (up, "dedicated_speaker_card", lambda c, i: False),
+                (up, "require_v2_only", lambda c: None),
                 (up, "acquire_waiting", fake_acquire),
-                (up, "same_speaker_card", lambda m, c, i: None),
+                (up, "same_speaker_card", lambda m, c, i, *when: None),
                 (up, "PROVISION_CONF", pconf),
                 (up, "tool", lambda name: "/usr/libexec/speakerguardd/" + name),
                 (up, "older_stop", lambda: None),
                 (up, "session_stop", lambda: None),
-                (up, "session_start", lambda: None),
+                (up, "session_start", lambda: True),
                 (up, "graph_deactivate", lambda: None),
                 (up, "interface_set", lambda c, v: None),
+                (up, "interface_get", lambda c: up.IF_V2),
                 (up, "run_v2", fake_run_v2),
                 (up, "selfcheck", fake_selfcheck),
-                (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
+                (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "inactive", "")),
                 (up, "wait_v2_granted", lambda since: True),
                 (up, "back_to_floor", spy_back),
                 (up, "mark_seat_pending", spy_mark),
@@ -891,27 +996,55 @@ class NoOlderDaemon(unittest.TestCase):
     not go through, nothing starts an older daemon (speakersafetyd,
     speakerguardd 0.1) and the volume lock is never written back."""
 
-    def floor(self, mode, at_boot):
+    def floor(self, mode, at_boot, *, fail=None, ident="AppleJ316", dedicated=False):
         import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
         order = []
         store = types.SimpleNamespace(interface="/nonexistent/sgb6-interface", save=lambda st: None)
-        with mock.patch.object(up, "systemctl", lambda *a: order.append(("systemctl",) + a) or types.SimpleNamespace(returncode=0)), \
+        def operation(name):
+            order.append((name,))
+            if name == fail:
+                raise up.Refused(name)
+            return True
+
+        with mock.patch.object(up, "systemctl", lambda *a: order.append(("systemctl",) + a) or types.SimpleNamespace(returncode=int(fail == "stop"))), \
                 mock.patch.object(up, "interface_set", lambda c, v: order.append(("interface", v))), \
-                mock.patch.object(up, "graph_deactivate", lambda: order.append(("graph_deactivate",))), \
-                mock.patch.object(up, "session_stop", lambda: order.append(("session_stop",))), \
-                mock.patch.object(up, "session_start", lambda: order.append(("session_start",))), \
+                mock.patch.object(up, "interface_get", return_value=None if fail == "selector" else up.IF_UNLOCK), \
+                mock.patch.object(up, "require_switch_idle", lambda *a, **kw: operation("idle")), \
+                mock.patch.object(up, "graph_deactivate", lambda: operation("graph_deactivate")), \
+                mock.patch.object(up, "session_stop", lambda: operation("session_stop")), \
+                mock.patch.object(up, "session_start", lambda: operation("session_start")), \
                 mock.patch.object(up, "starts_at_boot", lambda u: at_boot), \
                 mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
                 mock.patch.object(up, "PROVISION_CONF", "/nonexistent/sgb6-provision.conf"):
-            up.back_to_floor(store, {}, mode, "AppleJ316")
+            with (self.assertRaises((up.Refused, up.Retry)) if fail else contextlib.nullcontext()):
+                up.back_to_floor(store, {}, mode, "1", ident, stopped=True, dedicated=dedicated, supervisor=up.v2_unit())
         return order
+
+    def test_j715_failure_keeps_recovery_pending(self):
+        order = self.floor("dual", False, ident="AppleJ715", dedicated=True)
+        self.assertIn(("graph_deactivate",), order)
+        self.assertNotIn(("session_start",), order)
 
     def test_dual_kernel(self):
         order = self.floor("dual", True)
         self.assertEqual(order, [("session_stop",), ("systemctl", "stop", "speakerguardd-v2.service"),
-                                 ("graph_deactivate",), ("session_start",)])
+                                 ("idle",), ("graph_deactivate",), ("idle",), ("session_start",)])
+
+    def test_ambiguous_rollback_keeps_session_down(self):
+        for failure in ("session_stop", "stop", "idle", "graph_deactivate", "selector"):
+            with self.subTest(failure=failure):
+                self.assertNotIn(("session_start",), self.floor("dual", True, fail=failure))
+
+    def test_missing_graph_helper_refuses_both_transitions(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        with mock.patch.object(up, "tool", return_value=None), mock.patch.object(up, "run_v2") as call:
+            for operation in (up.graph_activate, up.graph_deactivate):
+                with self.subTest(op=operation), self.assertRaises(up.Refused):
+                    operation()
+            call.assert_not_called()
 
     def test_v2_only_kernel(self):
         # v2 as it ran before (the installer's bundle), never anything else
@@ -932,18 +1065,155 @@ class NoOlderDaemon(unittest.TestCase):
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
         calls = []
-        with mock.patch.object(up, "systemctl", lambda *a: calls.append(a) or types.SimpleNamespace(returncode=0)), \
+        def control(*args):
+            calls.append(args)
+            return types.SimpleNamespace(returncode=0, stdout="" if "ExecCondition" in args else "inactive")
+        with mock.patch.object(up, "systemctl", control), \
                 mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
             up.older_stop()
-        self.assertEqual(calls, [("stop", "speakersafetyd.service"), ("stop", "speakerguardd.service")])
+        self.assertEqual(calls, [
+            ("stop", "speakersafetyd.service"), ("show", "--property=ActiveState", "--value", "speakersafetyd.service"),
+            ("show", "-p", "ExecCondition", "--value", "speakerguardd.service"),
+            ("stop", "speakerguardd.service"), ("show", "--property=ActiveState", "--value", "speakerguardd.service")])
+
+    def test_upstream_supervisor_is_never_stopped_as_legacy(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        import types
+        gate = "{ path=/usr/libexec/speakerguardd/speakerguardd-gate ; argv[]=/usr/libexec/speakerguardd/speakerguardd-gate v2 ; }"
+        def control(*args):
+            if "ExecCondition" in args:
+                return types.SimpleNamespace(returncode=0, stdout=gate if args[-1] == "speakerguardd.service" else "")
+            return types.SimpleNamespace(returncode=0, stdout="active" if args[-1] == "speakerguardd.service" else "inactive")
+        with mock.patch.object(up, "systemctl", side_effect=control) as ctl:
+            self.assertEqual(up.v2_unit(), "speakerguardd.service")
+            self.assertNotIn("speakerguardd.service", up.older_units())
+            with mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
+                with self.assertRaises(up.Retry):
+                    up.older_stop()
+            self.assertNotIn(mock.call("stop", "speakerguardd.service"), ctl.call_args_list)
+
+    def test_legacy_state_must_be_known_and_stopped(self):
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for rc, state in ((1, "inactive"), (0, ""), (0, "active"), (0, "activating"), (0, "deactivating")):
+            with self.subTest(state=state), mock.patch.object(up, "older_units", return_value=["old.service"]), \
+                    mock.patch.object(up, "systemctl", return_value=types.SimpleNamespace(returncode=rc, stdout=state)):
+                with self.assertRaises(up.Retry):
+                    up.older_stop()
 
 
 class CheckKeepsTheInterface(unittest.TestCase):
-    """--check is a dry run: on a Mac whose speakers v2 already owns it never
+    """--check can power the amps. On a Mac whose speakers v2 already owns it never
     lends them to the switch test (that left the kernel on the volume lock,
     lease 0 and the speakers at the floor until a reboot). Otherwise the
     switch test gives v2's lease back where it found it, and never writes
     the volume lock: from there the kernel returns by itself."""
+
+    def setUp(self):
+        from aurora_speaker_upgrade import upgrade as up
+        from unittest import mock
+        # Synthetic card 4 is dedicated, card 1 has the jack on it too.
+        self.layout = self.enterContext(mock.patch.object(up, "dedicated_speaker_card",
+                                                        side_effect=lambda card, ident: card == "4"))
+
+    def test_graph_report_binds_the_scope_and_the_private_check(self):
+        from aurora_speaker_upgrade import upgrade as up
+        expected = dict(kernel="test-kernel", board="j715", params_sha256="1" * 64)
+        steps = [dict(name=name, result="pass") for name in ("kernel", "hardware", "voicing", "graph")]
+        report = dict(expected, result="pass", steps=steps, graph_scope="configuration-only")
+        self.assertEqual(up.checked_graph_scope(report, expected), "configuration-only")
+        self.assertEqual(up.checked_graph_scope(dict(report, graph_scope="live-pilot"), expected), "live-pilot")
+        for malformed in (None, [], {}, dict(report, result="refused"), dict(report, graph_scope=None),
+                          dict(report, board="other"), dict(report, kernel="previous"),
+                          dict(report, params_sha256="0" * 64), dict(report, steps=steps[:-1]),
+                          dict(report, steps=steps[:3] + steps[:1]),
+                          dict(report, steps=steps[:3] + [dict(name="graph", result="cannot-run")])):
+            self.assertIsNone(up.checked_graph_scope(malformed, expected))
+
+    def test_private_check_rejects_a_live_pilot_even_with_matching_identity(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        def run(argv, **kw):
+            reply = SimpleNamespace(returncode=0, stdout="", stderr="")
+            if argv[1] == "--help":
+                reply.stdout = ("run session-verify --private-speaker-card" if "provision" in argv[0] else
+                                "run --switch-interface verify --conf --graph-dir --json --deferred")
+            elif argv[1] == "run":
+                if mode == "dual":
+                    self.assertEqual(argv[-2:], ["--private-speaker-card", "4"])
+                else:
+                    self.assertNotIn("--private-speaker-card", argv)
+                params = Path(argv[argv.index("--root") + 1]) / up.PARAMS.lstrip("/")
+                params.parent.mkdir(parents=True)
+                params.write_bytes(b"synthetic")
+            elif argv[1] == "verify":
+                report = Path(argv[argv.index("--json") + 1])
+                self.assertEqual(Path(argv[argv.index("--graph-dir") + 1]), report.parent / "graph")
+                report.write_text(json.dumps(dict(
+                    result="pass", graph_scope=scope, board=identity.board, kernel=os.uname().release,
+                    params_sha256=hashlib.sha256(b"synthetic").hexdigest(),
+                    steps=[dict(name=n, result="pass") for n in ("kernel", "hardware", "voicing", "graph")],
+                )))
+            elif argv[1] != "generate":
+                self.fail(f"unexpected command {argv}")
+            return reply
+
+        for mode, board in (("dual", "j715"), ("dual", "j616s"), ("v2-only", "j616s")):
+            identity = SimpleNamespace(board=board, acoustic=38 if board == "j715" else 35, matches_dt=lambda: True)
+            cases = [("configuration-only", None, up.EXIT_OK), ("live-pilot", None, up.EXIT_RETRY)]
+            if mode == "dual":
+                cases.extend(("configuration-only", fault, up.EXIT_RETRY) for fault in ("changed", "busy"))
+            for scope, fault, expected in cases:
+                with self.subTest(mode=mode, scope=scope, fault=fault), tempfile.TemporaryDirectory() as d, \
+                        mock.patch.object(up.collect, "Identity", return_value=identity), \
+                        mock.patch.object(up.collect, "write_bundle"), \
+                        mock.patch.object(up, "interface_mode", return_value=(mode, "4")), \
+                        mock.patch.object(up, "require_v2_only"), \
+                        mock.patch.object(up, "card_identity", return_value="Apple" + board.upper()), \
+                        mock.patch.object(up, "acquire", return_value=({}, {"source": "test"})), \
+                        mock.patch.object(up, "digest", return_value="test"), \
+                        mock.patch.object(up, "tool", side_effect=lambda name: "/mock/" + name), \
+                        mock.patch.object(up, "systemctl", return_value=SimpleNamespace(returncode=0, stdout="inactive")), \
+                        mock.patch.object(up, "check_hardware", return_value=("pass", "synthetic")) as switch, \
+                        mock.patch.object(up, "require_check_window") as window, \
+                        mock.patch.object(up, "interface_get", side_effect=[
+                            up.IF_UNLOCK, up.IF_V2 if fault == "changed" else up.IF_UNLOCK]) as get, \
+                        mock.patch.object(up, "require_switch_idle",
+                                          side_effect=up.Retry("busy") if fault == "busy" else None) as idle, \
+                        mock.patch.object(up, "session_start") as restart, \
+                        mock.patch.object(up, "run", run), mock.patch.object(up, "say"):
+                    output = Path(d) / "result.json"
+                    args = SimpleNamespace(adt=None, json=output, scratch=d)
+                    self.assertEqual(up.cmd_check(args), expected)
+                    self.assertEqual(switch.call_count, int(mode == "dual"))
+                    result = json.loads(output.read_text())
+                    self.assertEqual(result["selfcheck"]["graph_scope"], scope)
+                    restart.assert_not_called()
+                    self.assertEqual(window.call_count, idle.call_count)
+                    if mode == "dual":
+                        self.assertEqual(switch.call_args.kwargs["before"], up.IF_UNLOCK)
+                        self.assertEqual(result["session_recovery"], "manual-review")
+                        self.assertEqual(idle.call_count, int(scope == "configuration-only"))
+                        self.assertEqual(get.call_count, 1 + int(scope == "configuration-only" and fault != "busy"))
+                        self.assertEqual([s["name"] for s in result["steps"]][-2:],
+                                         ["hardware switch test", "selfcheck verify"])
+                    else:
+                        self.assertNotIn("session_recovery", result)
+                        idle.assert_not_called()
+                        get.assert_not_called()
+                    if expected == up.EXIT_OK:
+                        self.assertEqual(result["result"], "pass")
+                        self.assertEqual(result["graph_scope"], "configuration-only")
+                        self.assertIn("unverified", result["reason"])
+                    else:
+                        self.assertEqual(result["result"], "cannot-run")
+                        self.assertEqual(result["steps"][-1]["result"], "cannot-run")
+                        self.assertNotIn("graph_scope", result)
 
     def amixer(self, value):
         import types
@@ -956,31 +1226,349 @@ class CheckKeepsTheInterface(unittest.TestCase):
     def test_interface_get(self):
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
-        for v, want in (("1", up.IF_V2), ("0", up.IF_UNLOCK)):
+        for v, want in (("1", up.IF_V2), ("0", up.IF_UNLOCK), ("0,1", None), ("1\n : values=1", None)):
             with mock.patch.object(up, "run", lambda argv, **kw: self.amixer(v)):
                 self.assertEqual(up.interface_get("AppleJ616"), want)
+
+    def test_selector_timeout_is_an_unknown_interface(self):
+        import subprocess
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        with mock.patch.object(up, "run", side_effect=subprocess.TimeoutExpired("read", 1)) as get:
+            self.assertIsNone(up.interface_get("4", timeout=1))
+            get.assert_called_once_with(["amixer", "-c", "4", "cget", "name=" + up.INTERFACE_CTL], timeout=1)
+
+    def test_private_window_excludes_competing_checks_and_requires_stopped_login(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for fault in ("active", "deferred", "denied", "running", "queued", "query", "login", "replaced", None):
+            missing = FileNotFoundError()
+            paths = {"active": [object()], "deferred": [missing, object()],
+                     "denied": [PermissionError()]}.get(fault, [missing, missing])
+            job = SimpleNamespace(returncode=int(fault == "query"), stderr="",
+                                  stdout="1 speakersafetyd.service start waiting" if fault == "queued" else "")
+            with self.subTest(fault=fault), mock.patch.object(up.os, "lstat", side_effect=paths), \
+                    mock.patch.object(up, "recovery_identity", side_effect=[1, 2 if fault == "replaced" else 1]), \
+                    mock.patch.object(up, "require_stopped", side_effect=up.Retry("running") if fault == "running" else None) as stop, \
+                    mock.patch.object(up, "systemctl", return_value=job) as jobs, \
+                    mock.patch.object(up, "_session", return_value=fault != "login") as seat:
+                if fault is not None:
+                    with self.assertRaises(up.Retry):
+                        up.require_check_window(stopped=True)
+                else:
+                    up.require_check_window(stopped=True)
+                    self.assertEqual(stop.call_count, 4)
+                    self.assertEqual(jobs.call_args.args[0], "list-jobs")
+                if fault in (None, "login", "replaced"):
+                    seat.assert_called_once_with("session-verify", up.SESSION_STOP_LIMIT_S)
+                else:
+                    seat.assert_not_called()
+
+    def test_private_window_rejects_replaced_or_unsafe_recovery(self):
+        from pathlib import Path
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(up, "SESSION_GRAPH", d):
+            path = Path(d) / "session.stopped"
+            with self.assertRaises(up.Retry):
+                up.recovery_identity()
+            path.write_text("synthetic")
+            path.chmod(0o600)
+            first = up.recovery_identity()
+            new = Path(d) / "other"
+            new.write_bytes(path.read_bytes())
+            new.chmod(0o600)
+            new.replace(path)
+            second = up.recovery_identity()
+            with mock.patch.object(up, "require_check_window", side_effect=[first, first, second]):
+                recovery = up.CheckRecovery()
+                recovery.verify()
+                recovery.verify()
+                with self.assertRaises(up.Retry):
+                    recovery.verify()
+            path.chmod(0o666)
+            with self.assertRaises(up.Retry):
+                up.recovery_identity()
+            path.rename(new)
+            path.symlink_to(new)
+            with self.assertRaises(up.Retry):
+                up.recovery_identity()
+
+    def test_j715_rejects_redirected_recovery_before_stopping_anything(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        with mock.patch.dict(os.environ, {"SGV2_PROVISION_ROOT": "/fake"}), \
+                mock.patch.object(up, "run") as run, mock.patch.object(up, "older_stop") as older, \
+                mock.patch.object(up, "session_stop") as stop:
+            with self.assertRaisesRegex(up.Retry, "cannot redirect"):
+                up.check_hardware("/fake", "4", "/p", "/s", "/c", "AppleJ715")
+            run.assert_not_called()
+            older.assert_not_called()
+            stop.assert_not_called()
+
+    def test_existing_audio_recovery_blocks_another_upgrade(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(up, "SESSION_GRAPH", d):
+            up.require_no_recovery()
+            record = Path(d) / "session.stopped"
+            record.write_text("login=alice\n")
+            with self.assertRaises(up.Retry):
+                up.require_no_recovery()
+            record.unlink()
+            record.symlink_to("missing")
+            with self.assertRaises(up.Retry):
+                up.require_no_recovery()
+            with mock.patch.object(up, "SESSION_GRAPH", record):
+                with self.assertRaises(up.Retry):
+                    up.require_no_recovery()
+
+    def test_j715_requires_closed_named_pcms_and_zero_grants(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        from pathlib import Path
+        import types
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(up, "run") as get:
+            card = Path(d) / "card4"
+            override = Path(d) / "override"
+            override.write_text("0\n")
+            for pcm, name in (("pcm9p", "Secondary (*)"), ("pcm7c", "Speaker Sense")):
+                root = card / pcm
+                (root / "sub0").mkdir(parents=True)
+                (root / "info").write_text(f"id: {name}\n")
+                (root / "sub0/status").write_text("closed\n")
+            idle = types.SimpleNamespace(returncode=0, stdout="  : values=0\n")
+            get.return_value = idle
+            up.require_dedicated_idle("4", d, override)
+            self.assertEqual(get.call_args_list, [
+                mock.call(["amixer", "-c", "4", "cget", "name=" + n], timeout=4)
+                for n in (up.IF_V2, up.IF_UNLOCK)])
+            for path, bad in ((override, "1"), (card / "pcm9p/sub0/status", "RUNNING"),
+                              (card / "pcm7c/sub0/status", ""), (card / "pcm7c/info", "id: Secondary")):
+                original = path.read_text()
+                path.write_text(bad)
+                with self.subTest(file=path), self.assertRaises(up.Retry):
+                    up.require_dedicated_idle("4", d, override)
+                path.write_text(original)
+            for index in range(2):
+                for code, data in ((0, "1"), (0, "0\n: values=0"), (1, "0")):
+                    reads = [idle, idle]
+                    reads[index] = types.SimpleNamespace(returncode=code, stdout=": values=" + data)
+                    get.side_effect = reads
+                    with self.subTest(control=index, code=code, data=data), self.assertRaises(up.Retry):
+                        up.require_dedicated_idle("4", d, override)
+            (card / "pcm7c/sub0/status").unlink()
+            with self.assertRaises(up.Retry):
+                up.require_dedicated_idle("4", d, override)
+
+    def test_failed_switch_never_restores_a_selector_or_starts_audio(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        import types
+        for result, want in ((types.SimpleNamespace(returncode=2, stderr="pcm1p stayed in use for 15 s"), "cannot-run"),
+                             (types.SimpleNamespace(returncode=1, stderr="switch refused"), "refused"),
+                             (OSError("cannot start"), None)):
+            with self.subTest(result=result), mock.patch.object(up, "older_stop"), \
+                    mock.patch.object(up, "require_check_window"), \
+                    mock.patch.object(up, "session_stop"), mock.patch.object(up, "session_start") as restart, \
+                    mock.patch.object(up, "require_switch_idle"), mock.patch.object(up, "interface_set") as put, \
+                    mock.patch.object(up, "interface_get", side_effect=[up.IF_V2, up.IF_V2]), \
+                    mock.patch.object(up, "v2_tuning_args", return_value=[]), mock.patch.object(up, "run", side_effect=[result]) as run:
+                args = ("/fake", "4", "/p", "/s", "/c", "AppleJ715")
+                if want is None:
+                    with self.assertRaisesRegex(up.Retry, "recovery pending"):
+                        up.check_hardware(*args)
+                else:
+                    outcome, detail = up.check_hardware(*args)
+                    self.assertEqual(outcome, want)
+                    self.assertIn("recovery pending", detail)
+                command = run.call_args.args[0]
+                flag = command.index("--deferred")
+                self.assertLess(flag, command.index("--"))
+                self.assertEqual(command[flag + 1], "/s/selfcheck.deferred")
+                put.assert_not_called()
+                restart.assert_not_called()
+
+    def test_restore_requires_idle_and_confirmed_selector_before_restart(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        import types
+        for stage in ("write", "read", "busy", "idle"):
+            with self.subTest(stage=stage), mock.patch.object(up, "older_stop"), \
+                    mock.patch.object(up, "require_check_window"), \
+                    mock.patch.object(up, "session_stop"), mock.patch.object(up, "session_start") as restart, \
+                    mock.patch.object(up, "require_switch_idle", side_effect=[
+                        None, up.Retry("competing owner") if stage == "busy" else None,
+                        up.Retry("busy") if stage == "idle" else None]), \
+                    mock.patch.object(up, "interface_set", side_effect=up.Refused("write") if stage == "write" else None), \
+                    mock.patch.object(up, "interface_get", side_effect=[up.IF_V2, up.IF_V2, up.IF_UNLOCK, None]), \
+                    mock.patch.object(up, "v2_tuning_args", return_value=[]), \
+                    mock.patch.object(up, "run", return_value=types.SimpleNamespace(returncode=0)):
+                with self.assertRaisesRegex((up.Retry, up.Refused), "recovery pending"):
+                    up.check_hardware("/fake", "4", "/p", "/s", "/c", "AppleJ715")
+                restart.assert_not_called()
+
+    def test_j715_withholds_restart_even_when_the_selector_returns(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        lease, lock = up.IF_V2, up.IF_UNLOCK
+        for before, after, waiting, restored in (
+                (lock, lock, [], []), (lease, lease, [], []),
+                (lease, lock, [], [lease]), (lock, lease, [lease, lock], [])):
+            reads = [before, before, after, *waiting, *restored, before]
+            with self.subTest(before=before, after=after), mock.patch.object(up, "older_stop"), \
+                    mock.patch.object(up, "require_check_window") as window, \
+                    mock.patch.object(up, "session_stop") as stop, mock.patch.object(up, "session_start") as start, \
+                    mock.patch.object(up, "require_switch_idle") as idle, mock.patch.object(up, "interface_set") as put, \
+                    mock.patch.object(up, "interface_get", side_effect=reads) as get, \
+                    mock.patch.object(up.time, "sleep") as sleep, mock.patch.object(up, "v2_tuning_args", return_value=[]), \
+                    mock.patch.object(up, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                result = up.check_hardware("/fake", "4", "/p", "/s", "/c", "AppleJ715")
+                self.assertEqual(result, ("pass", "silent switch test passed on this kernel (private record)"))
+                self.assertEqual(put.call_args_list, [mock.call("4", v) for v in restored])
+                self.assertEqual(get.call_count, len(reads))
+                self.assertEqual(sleep.call_count, len(waiting))
+                self.assertEqual(idle.call_count, 3 + len(restored))
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs, {"umask": up.V2_UMASK})
+                self.assertEqual(window.call_args_list, [mock.call(stopped=False)] + [mock.call(stopped=True)] * 3)
+                stop.assert_called_once()
+                start.assert_not_called()
+
+    def test_j715_unknown_busy_changed_or_late_return_blocks_success(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        import subprocess
+        lease, lock = up.IF_V2, up.IF_UNLOCK
+        for fault in ("unknown", "changed", "busy", "timeout", "read timeout", "late"):
+            poll = {"unknown": None, "timeout": lease,
+                    "read timeout": subprocess.TimeoutExpired("read", 4)}.get(fault, lock)
+            reads = [lock, lock, lease, *([poll] * 34 if fault == "timeout" else [poll]),
+                     lease if fault == "changed" else lock]
+            now = [0]
+            def sleep(seconds):
+                now[0] += seconds
+            def read(card, **kw):
+                if kw:
+                    self.assertGreater(kw["timeout"], 0)
+                    self.assertLessEqual(kw["timeout"], min(4, 35 - now[0]))
+                    if fault == "late":
+                        now[0] = 35
+                value = reads.pop(0)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+            with self.subTest(fault=fault), mock.patch.object(up, "older_stop"), \
+                    mock.patch.object(up, "require_check_window"), \
+                    mock.patch.object(up, "session_stop"), mock.patch.object(up, "session_start") as start, \
+                    mock.patch.object(up, "require_switch_idle", side_effect=[
+                        None, None, up.Retry("busy") if fault == "busy" else None]), \
+                    mock.patch.object(up, "interface_set") as put, mock.patch.object(up, "interface_get", read), \
+                    mock.patch.object(up.time, "monotonic", lambda: now[0]), mock.patch.object(up.time, "sleep", sleep), \
+                    mock.patch.object(up, "v2_tuning_args", return_value=[]), \
+                    mock.patch.object(up, "run", return_value=SimpleNamespace(returncode=0)):
+                with self.assertRaisesRegex(up.Retry, "recovery pending"):
+                    up.check_hardware("/fake", "4", "/p", "/s", "/c", "AppleJ715")
+                self.assertEqual(now[0], 35 if fault in ("timeout", "late") else 1)
+                put.assert_not_called()
+                start.assert_not_called()
 
     def test_switch_test_hands_back_only_the_lease(self):
         import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
         sets, ctl = [], []
-        for found, want in ((up.IF_V2, [up.IF_V2]), (up.IF_UNLOCK, []), (None, [])):
+        for found, after, want in ((up.IF_V2, up.IF_UNLOCK, [up.IF_V2]), (up.IF_V2, up.IF_V2, []),
+                                   (up.IF_UNLOCK, up.IF_UNLOCK, []), (up.IF_UNLOCK, up.IF_V2, []), (None, None, [])):
             sets.clear()
             ctl.clear()
-            with mock.patch.object(up, "interface_get", return_value=found), \
+            reads = [found, found, after, found]
+            with mock.patch.object(up, "interface_get", side_effect=reads), \
+                    mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
+                    mock.patch.object(up, "same_speaker_card"), \
                     mock.patch.object(up, "interface_set", lambda c, v: sets.append(v)), \
                     mock.patch.object(up, "older_units", return_value=["speakersafetyd.service"]), \
-                    mock.patch.object(up, "systemctl", lambda *a: ctl.append(a) or types.SimpleNamespace(returncode=0)), \
+                    mock.patch.object(up, "systemctl", lambda *a: ctl.append(a) or types.SimpleNamespace(returncode=0, stdout="inactive")), \
                     mock.patch.object(up, "session_stop", lambda: None), \
-                    mock.patch.object(up, "session_start", lambda: None), \
+                    mock.patch.object(up, "session_start", return_value=True) as restart, \
                     mock.patch.object(up, "v2_tuning_args", return_value=[]), \
-                    mock.patch.object(up, "run", lambda argv, **kw: types.SimpleNamespace(returncode=2, stdout="", stderr="pcm1p stayed in use for 15 s")):
-                res, _ = up.check_hardware("/x/selfcheck", "AppleJ616", "/p", "/s", "/c")
-            self.assertEqual(res, "cannot-run")
+                    mock.patch.object(up, "run", return_value=types.SimpleNamespace(returncode=0)):
+                res, detail = up.check_hardware("/x/selfcheck", "1", "/p", "/s", "/c", "AppleJ616")
+            self.assertEqual(res, "cannot-run" if found is None else "pass")
+            self.assertEqual(restart.call_count, int(found is not None))
+            self.assertEqual("return pending" in detail, found == up.IF_UNLOCK and after == up.IF_V2)
             self.assertEqual(sets, want, found)
             # an older daemon that still ran is stopped, and stays stopped
-            self.assertEqual(ctl, [("stop", "speakersafetyd.service")])
+            checks = [("show", "--property=ActiveState", "--value", name)
+                      for name in ("speakersafetyd.service", *up.V2_UNITS)]
+            self.assertEqual(ctl, [] if found is None else [
+                ("stop", "speakersafetyd.service"), checks[0], *checks, *checks, *(checks if want else [])])
+
+    def test_daemon_restart_vetoes_switch_and_restore(self):
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for unit in ("speakersafetyd.service", *up.V2_UNITS):
+            for after in (False, True):
+                attempts = []
+                def show(*args):
+                    busy = args[-1] == unit and bool(attempts) == after
+                    return types.SimpleNamespace(returncode=0, stdout="activating" if busy else "inactive")
+
+                def switch(*args, **kwargs):
+                    self.assertEqual(kwargs, {"umask": up.V2_UMASK})
+                    attempts.append(args)
+                    return types.SimpleNamespace(returncode=0)
+
+                with self.subTest(unit=unit, after=after), mock.patch.object(up, "systemctl", show), \
+                        mock.patch.object(up, "older_stop"), mock.patch.object(up, "same_speaker_card"), \
+                        mock.patch.object(up, "session_stop"), mock.patch.object(up, "session_start") as restart, \
+                        mock.patch.object(up, "v2_tuning_args", return_value=[]), mock.patch.object(up, "run", switch), \
+                        mock.patch.object(up, "interface_set") as put, mock.patch.object(up, "interface_get",
+                            side_effect=[up.IF_V2, up.IF_V2, up.IF_UNLOCK, up.IF_V2]):
+                    with self.assertRaises(up.Retry):
+                        up.check_hardware("/fake", "1", "/p", "/s", "/c", "AppleJ616")
+                    self.assertEqual(len(attempts), int(after))
+                    put.assert_not_called()
+                    restart.assert_not_called()
+
+    def test_unsupported_interface_after_switch_never_written(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for value in (None, "unknown"):
+            with self.subTest(value=value), mock.patch.object(up, "older_stop"), \
+                    mock.patch.object(up, "require_stopped"), mock.patch.object(up, "v2_unit"), \
+                    mock.patch.object(up, "same_speaker_card"), mock.patch.object(up, "session_stop"), \
+                    mock.patch.object(up, "session_start") as restart, mock.patch.object(up, "run") as call, \
+                    mock.patch.object(up, "v2_tuning_args", return_value=[]), mock.patch.object(up, "interface_set") as put, \
+                    mock.patch.object(up, "interface_get", side_effect=[up.IF_V2, up.IF_V2, value, up.IF_V2]):
+                call.return_value.returncode = 0
+                with self.assertRaises(up.Retry):
+                    up.check_hardware("/fake", "1", "/p", "/s", "/c", "AppleJ616")
+                put.assert_not_called()
+                restart.assert_not_called()
+
+    def test_replaced_card_cannot_receive_test_or_restore(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for checks in ([up.Retry("gone")], [None, up.Retry("gone")]):
+            with mock.patch.object(up, "same_speaker_card", side_effect=checks), \
+                    mock.patch.object(up, "v2_unit"), mock.patch.object(up, "require_stopped"), \
+                    mock.patch.object(up, "interface_get", return_value=up.IF_V2), \
+                    mock.patch.object(up, "interface_set") as put, mock.patch.object(up, "older_stop"), \
+                    mock.patch.object(up, "session_stop"), mock.patch.object(up, "session_start") as start, \
+                    mock.patch.object(up, "v2_tuning_args", return_value=[]), mock.patch.object(up, "run") as run:
+                run.return_value.returncode = 0
+                with self.assertRaises(up.Retry):
+                    up.check_hardware("/fake", "1", "/p", "/s", "/c", "AppleJ616")
+                self.assertEqual(run.call_count, len(checks) - 1)
+                put.assert_not_called()
+                start.assert_not_called()
 
     def test_check_does_not_take_the_speakers_from_v2(self):
         import types, tempfile
@@ -995,7 +1583,8 @@ class CheckKeepsTheInterface(unittest.TestCase):
                     return types.SimpleNamespace(returncode=0, stdout="run --switch-interface verify --conf", stderr="")
                 if argv[1:2] == ["run"]:
                     os.makedirs(os.path.join(argv[-1], up.PARAMS.lstrip("/")).rsplit("/", 1)[0], exist_ok=True)
-                    open(os.path.join(argv[-1], up.PARAMS.lstrip("/")), "wb").write(b"blob")
+                    with open(os.path.join(argv[-1], up.PARAMS.lstrip("/")), "wb") as output:
+                        output.write(b"blob")
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ616")), \
@@ -1006,7 +1595,7 @@ class CheckKeepsTheInterface(unittest.TestCase):
                     mock.patch.object(up, "tool", lambda n: "/x/" + n), \
                     mock.patch.object(up, "run", run), \
                     mock.patch.object(up, "interface_get", return_value=up.IF_V2), \
-                    mock.patch.object(up, "systemctl", lambda *x: types.SimpleNamespace(returncode=0, stdout="", stderr="")), \
+                    mock.patch.object(up, "systemctl", lambda *x: types.SimpleNamespace(returncode=0, stdout="active", stderr="")), \
                     mock.patch.object(up, "check_hardware", lambda *x: called.append(x) or ("pass", "")), \
                     mock.patch.object(up, "say", lambda m: None):
                 rc = up.cmd_check(a)
@@ -1058,6 +1647,27 @@ class RunRechecksTheLiveState(unittest.TestCase):
         from aurora_speaker_upgrade import upgrade as up
         self.up, self.types = up, types
 
+    def test_active_but_unverified_is_never_a_reason_to_reswitch(self):
+        from unittest import mock
+        up = self.up
+        with mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
+                mock.patch.object(up, "systemctl", return_value=self.types.SimpleNamespace(returncode=0)), \
+                mock.patch.object(up, "interface_get", return_value=up.IF_V2) as interface, \
+                mock.patch.object(up, "_supervisor_invocation", return_value={"_PID": "120"}) as ident, \
+                mock.patch.object(up, "_supervisor_ready", return_value=True) as ready:
+            self.assertTrue(up.v2_owns_speakers("dual", "1"))
+            self.assertFalse(up.v2_owns_speakers("legacy-only", "1"))
+            ready.return_value = False
+            with self.assertRaises(up.Retry):
+                up.v2_owns_speakers("dual", "1")
+            ready.return_value = True
+            ident.side_effect = [{"_PID": "120"}, {"_PID": "121"}]
+            with self.assertRaises(up.Retry):
+                up.v2_owns_speakers("dual", "1")
+            interface.return_value = up.IF_UNLOCK
+            with self.assertRaises(up.Retry):
+                up.v2_owns_speakers("dual", "1")
+
     def run_with(self, at_boot, owns):
         import json, contextlib, io
         from unittest import mock
@@ -1067,8 +1677,9 @@ class RunRechecksTheLiveState(unittest.TestCase):
                                       read_bundle=lambda: {up.audio_tuning.MANIFEST: json.dumps(manifest)})
         acquired = []
         with mock.patch.object(up, "Store", return_value=store), \
-                mock.patch.object(up.collect, "Identity", return_value=types.SimpleNamespace(unit="U1", matches_dt=lambda: True)), \
+                mock.patch.object(up.collect, "Identity", return_value=types.SimpleNamespace(unit="U1", board="j316s", acoustic=9, matches_dt=lambda: True)), \
                 mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ316")), \
+                mock.patch.object(up, "dedicated_speaker_card", return_value=False), \
                 mock.patch.object(up, "card_identity", return_value="AppleJ316"), \
                 mock.patch.object(up, "read_text", return_value="v2\n"), \
                 mock.patch.object(up, "v2_owns_speakers", return_value=owns), \
@@ -1151,10 +1762,12 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         store = types.SimpleNamespace(state=lambda: {"switched": switched}, interface="/x/interface",
                                       read_bundle=lambda: bundle)
         acquired = []
-        ident = types.SimpleNamespace(unit="U1", acoustic=37, matches_dt=lambda: True)
+        ident = types.SimpleNamespace(unit="U1", board="j713", acoustic=37, matches_dt=lambda: True)
         with mock.patch.object(up, "Store", return_value=store), \
                 mock.patch.object(up.collect, "Identity", return_value=ident), \
                 mock.patch.object(up, "interface_mode", return_value=("v2-only", "AppleJ713")), \
+                mock.patch.object(up, "dedicated_speaker_card", return_value=True), \
+                mock.patch.object(up, "require_v2_only"), \
                 mock.patch.object(up, "card_identity", return_value="AppleJ713"), \
                 mock.patch.object(up, "playback_proof", return_value=[{"evidence": "x"}] if proven else []), \
                 mock.patch.object(up, "acquire", side_effect=lambda *x: acquired.append(1) or (_ for _ in ()).throw(up.Retry("stop here"))):
@@ -1222,6 +1835,10 @@ class NoConfirmation(unittest.TestCase):
         import io
         from aurora_speaker_upgrade import upgrade as up
         self.up, self.io = up, io
+        from unittest import mock
+        private = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(up, "SESSION_GRAPH", os.path.join(private, "graph")))
+        self.scratch = os.path.join(private, "scratch")
         self.saved = (up.cmd_run, up.cmd_check, up.cmd_status, up.locked, os.geteuid, sys.stdin)
         self.ran = []
         for name in ("run", "check", "status"):
@@ -1239,7 +1856,7 @@ class NoConfirmation(unittest.TestCase):
         import contextlib
         err = self.io.StringIO()
         with contextlib.redirect_stderr(err):
-            rc = self.up.main(list(argv) + ["--scratch", "/nonexistent/sgb6-test-scratch"])
+            rc = self.up.main(list(argv) + ["--scratch", self.scratch])
         return rc, err.getvalue()
 
     def test_non_interactive_run_switches(self):
@@ -1280,6 +1897,10 @@ class LockLoserKeepsScratch(unittest.TestCase):
         self.up = up
         self.saved = (up.LOCK, up.cmd_check, os.geteuid)
         self.d = tempfile.mkdtemp()
+        from unittest import mock
+        self.enterContext(mock.patch.object(up, "SESSION_GRAPH", os.path.join(self.d, "graph")))
+        for command in ("cmd_run", "cmd_collect", "cmd_interface_apply"):
+            self.enterContext(mock.patch.object(up, command, side_effect=AssertionError("unexpected invocation")))
         up.LOCK = os.path.join(self.d, "lock")
         self.scratch = os.path.join(self.d, "scratch")
         os.geteuid = lambda: 0
@@ -1303,7 +1924,7 @@ class LockLoserKeepsScratch(unittest.TestCase):
         fd = os.open(up.LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)          # the running invocation
-            for cmd in ("check", "run", "collect"):
+            for cmd in ("check", "run", "collect", "interface-apply"):
                 argv = [cmd] + (["--out", os.path.join(self.d, "out")] if cmd == "collect" else [])
                 rc, err = self.main(*argv)
                 self.assertEqual(rc, up.EXIT_RETRY, cmd)
@@ -1311,6 +1932,16 @@ class LockLoserKeepsScratch(unittest.TestCase):
                 self.assertTrue(os.path.isdir(stage), cmd)
         finally:
             os.close(fd)
+
+    def test_interface_apply_cannot_bypass_recovery(self):
+        up = self.up
+        os.mkdir(up.SESSION_GRAPH)
+        with open(os.path.join(up.SESSION_GRAPH, "session.stopped"), "w") as record:
+            record.write("synthetic")
+        rc, err = self.main("interface-apply")
+        self.assertEqual(rc, up.EXIT_RETRY)
+        self.assertIn("recovery pending", err)
+        up.cmd_interface_apply.assert_not_called()
 
     def test_lock_holder_removes_its_scratch(self):
         up = self.up

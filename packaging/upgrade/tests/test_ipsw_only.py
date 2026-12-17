@@ -168,6 +168,8 @@ class OfflineAtBoot(unittest.TestCase):
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("v2-only", "card")), \
                     mock.patch.object(up, "card_identity", return_value="card"), \
+                    mock.patch.object(up, "dedicated_speaker_card", return_value=True), \
+                    mock.patch.object(up, "require_v2_only"), \
                     mock.patch.object(up, "playback_proof", return_value=True), \
                     mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
                     mock.patch.object(up, "NET_WAIT_S", 0), \

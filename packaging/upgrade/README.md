@@ -10,12 +10,35 @@ daemon runs and the kernel's own limit holds the speakers.
 ```sh
 sudo aurora-speaker-upgrade            # collect, compile, self-check, switch (idempotent)
 sudo aurora-speaker-upgrade status
-sudo aurora-speaker-upgrade --check [--json F]   # dry run: collect, compile, self-check in /run; nothing stored or switched
+sudo aurora-speaker-upgrade --check [--json F]   # hardware test, may power amplifiers and interrupt desktop audio
 ```
 
-On a dual kernel `--check` lends the speakers to the silent switch test
-for a few seconds; an older speaker daemon still running there is stopped
-and stays stopped.
+On a dual kernel `--check` can switch speaker protection temporarily and
+stream digital silence. An older speaker daemon running there is stopped
+and stays stopped. On a dedicated speaker card the check withholds automatic desktop
+audio restart, even after a pass. Plan recovery with the original login
+before testing. A pending `session.stopped` record blocks another check
+or migration. Keep it for review. Other processes can still restart audio.
+
+The helper follows the ALSA card to its enabled device-tree node. A
+speaker link with a Headphone Jack link on that same node identifies a
+shared card. An ambiguous binding stops the check. For a dedicated card
+the ALSA ID must match the device-tree model and both speaker playback
+and sense must be present. A separate jack card cannot qualify.
+
+The dedicated card check waits up to 35 seconds for a delayed kernel return and
+rechecks the original selector and idle state after graph verification.
+A matching provisioner reads the actual card metadata while keeping the
+compiled tuning and configuration in a fresh private directory. It checks
+the original login and the stopped audio services and sockets again before
+and after the switch and after graph verification. These are observations
+at specific times. An exclusive maintenance window is still required.
+A pending production check or an outstanding self-check marker requires
+review before retrying. Preserve any such marker and recovery record.
+A pass covers private configuration and the switch only. Playback and
+desktop recovery need separate review. Use a dedicated empty root-only
+scratch directory. The helper removes the entire scratch tree on exit.
+Save any private JSON report outside it.
 
 `--revert` and `--purge` are gone: there is no older protection to go back
 to. Both are refused (exit 1) with that reason and change nothing, so an old
