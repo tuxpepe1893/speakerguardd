@@ -1626,6 +1626,8 @@ class CheckCompilesAgainstTheLiveCards(unittest.TestCase):
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="stop after compile")
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ704")), \
+                    mock.patch.object(up, "switch_layout", lambda *a, **kw: False), \
+                    mock.patch.object(up, "same_speaker_card", lambda *a, **kw: None), \
                     mock.patch.object(up, "acquire", return_value=({}, {"route": 0, "source": "test"})), \
                     mock.patch.object(up, "digest", return_value="d"), \
                     mock.patch.object(up.collect, "write_bundle", lambda b, p: os.makedirs(p, exist_ok=True)), \

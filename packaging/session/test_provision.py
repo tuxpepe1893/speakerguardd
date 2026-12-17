@@ -3341,8 +3341,8 @@ class Gate(Base):
         with mock.patch.object(sc, "derive_live", return_value=(hw, w, desc, [])), \
                 mock.patch.object(sc, "lv2_shadows", return_value=[]), \
                 mock.patch.object(sc, "blob_rate", return_value=w["rate"]), \
-                mock.patch.object(sc, "find_card", return_value=(0, desc["card"])), \
                 mock.patch.object(sc.wiring, "live_card", return_value=None), \
+                mock.patch.object(sc, "find_card", return_value=(0, desc["card"])), \
                 mock.patch.object(sc.wiring, "speaker_devices", return_value=devices) as pcm:
             self.assertEqual(sc.cmd_run(args), 0)
             self.assertEqual(pcm.call_count, 1)
@@ -3452,6 +3452,7 @@ class Gate(Base):
         with mock.patch.object(sc, "derive_live", return_value=(hw, w, desc, [])), \
                 mock.patch.object(sc, "lv2_shadows", return_value=[]), \
                 mock.patch.object(sc, "blob_rate", return_value=w["rate"]), \
+                mock.patch.object(sc.wiring, "live_card", return_value=None), \
                 mock.patch.object(sc, "find_card", return_value=(0, desc["card"])), \
                 mock.patch.object(sc, "audio_of", side_effect=lambda hw: audio[0]), \
                 mock.patch.object(sc, "active", side_effect=tested):
